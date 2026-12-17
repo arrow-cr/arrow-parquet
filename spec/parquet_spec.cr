@@ -477,6 +477,109 @@ describe "Querious Native Apache Parquet Reader & Writer" do
       range_store.range_bytes_read.should be < (total_size // 2)
     end
   end
+
+  it "supports multi-partition parallel ParquetScanExec, scan_bytes_limit enforcement, and CachingObjectStore metadata reads" do
+    with_checked_pool do |pool|
+      schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.utf8_view, nullable: false),
+        Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+      ])
+
+      batches = (0...8).map do |rg_idx|
+        grps = Array(String).new(10) { |i| "k#{i % 4}" }
+        vals = Array(Int64).new(10) { |i| (rg_idx * 10 + i + 1).to_i64 }
+        Querious::Columnar::RecordBatch.new(schema, [
+          Querious::Columnar::Utf8ViewArray.from_values(grps, pool: pool),
+          Querious::Columnar::Int64Array.from_values(vals, pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+      end
+
+      backing = Querious::IOStore::MemoryObjectStore.new
+      w_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      w_session.object_stores.register("memraw", backing)
+      src = w_session.register_batches("src_pq_par", schema, batches)
+      w_session.write_parquet(
+        w_session.sql("SELECT * FROM src_pq_par"),
+        "memraw://multi_rg.parquet",
+        Querious::IOFormat::Parquet::WriterOptions.new(row_group_size: 10),
+      )
+      src.release
+
+      # CachingObjectStore metadata reads + read_metadata_if_exists
+      cached_store = Querious::IOStore::CachingObjectStore.new(backing, block_size: 4096)
+      meta1 = Querious::IOFormat::Parquet::Reader.read_metadata(cached_store, "multi_rg.parquet")
+      meta1.row_groups.size.should eq(8)
+      misses_after_first = cached_store.cache_misses
+
+      meta2 = Querious::IOFormat::Parquet::Reader.read_metadata(cached_store, "multi_rg.parquet")
+      meta2.row_groups.size.should eq(8)
+      cached_store.cache_misses.should eq(misses_after_first)
+      cached_store.cache_hits.should be > 0_i64
+
+      Querious::IOFormat::Parquet::Reader.read_metadata_if_exists(cached_store, "does_not_exist.parquet").should be_nil
+      Querious::IOFormat::Parquet::Reader.read_metadata_if_exists(cached_store, "multi_rg.parquet").should_not be_nil
+
+      # Multi-partition sharding via output_partitioning & with_target_partitions
+      pq_tbl = Querious::IOFormat::Parquet::ParquetTable.new(cached_store, "multi_rg.parquet", metadata: meta1)
+      base_exec = pq_tbl.scan(nil, [] of Querious::LogicalExpr, nil).as(Querious::IOFormat::Parquet::ParquetScanExec)
+      base_exec.output_partitioning.partition_count.should eq(1)
+
+      part_exec = base_exec.with_target_partitions(4).as(Querious::IOFormat::Parquet::ParquetScanExec)
+      part_exec.output_partitioning.partition_count.should eq(4)
+      part_exec.explain.should contain("partitions=4")
+
+      ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      total_rows = 0_i64
+      total_sum = 0_i64
+      4.times do |p|
+        out = part_exec.execute(p, ctx).collect_batches
+        out.each do |b|
+          total_rows += b.row_count.to_i64
+          arr = b["val"].as(Querious::Columnar::Int64Array)
+          b.row_count.times { |i| total_sum += arr.raw_value(i) }
+          b.release
+        end
+      end
+      total_rows.should eq(80_i64)
+      total_sum.should eq((1..80).sum.to_i64)
+      ctx.scanned_bytes.should be > 0_i64
+
+      # End-to-end parallel SQL GROUP BY with target_partitions=4
+      par_env = Querious::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
+      par_session = Querious::Session.new(par_env)
+      par_session.register_table("pq_par", pq_tbl)
+      q = par_session.sql("SELECT grp, SUM(val) AS s, COUNT(*) AS c FROM pq_par GROUP BY grp ORDER BY grp")
+      phys = par_session.create_physical_plan(q)
+      phys.explain.should contain("partitions=4")
+      res = par_session.collect(q)
+      begin
+        sum_all = 0_i64
+        cnt_all = 0_i64
+        res.each do |b|
+          s_col = b["s"].as(Querious::Columnar::Int64Array)
+          c_col = b["c"].as(Querious::Columnar::Int64Array)
+          b.row_count.times do |i|
+            sum_all += s_col.raw_value(i)
+            cnt_all += c_col.raw_value(i)
+          end
+        end
+        cnt_all.should eq(80_i64)
+        sum_all.should eq((1..80).sum.to_i64)
+      ensure
+        res.each(&.release)
+      end
+
+      # Scan-byte budget enforcement raises ScanLimitError with zero leaks
+      tight_session = Querious::Session.new(
+        Querious::RuntimeEnv.new(memory_pool: pool),
+        config: Querious::SessionConfig.new(scan_bytes_limit: 64_i64),
+      )
+      tight_session.register_table("pq_tight", pq_tbl)
+      expect_raises(Querious::ScanLimitError) do
+        tight_session.collect(tight_session.sql("SELECT grp, val FROM pq_tight"))
+      end
+    end
+  end
 end
 
 private class RangeOnlyParquetStore

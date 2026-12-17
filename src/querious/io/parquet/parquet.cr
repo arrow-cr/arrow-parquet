@@ -918,6 +918,7 @@ module Querious
           magic = Bytes.new(4)
           io.read_fully(magic)
           raise Error.new("Invalid Parquet trailing magic") unless magic == MAGIC
+          raise Error.new("Invalid Parquet footer length: #{footer_len}") if footer_len < 0
 
           io.seek(-(8 + footer_len), IO::Seek::End)
           footer_bytes = Bytes.new(footer_len)
@@ -925,8 +926,15 @@ module Querious
           FileMetaData.read_thrift(ThriftCompact::Reader.new(IO::Memory.new(footer_bytes, writable: false)))
         end
 
+        # Parses Parquet `FileMetaData` directly from an in-memory byte slice
+        # (e.g. returned by `ObjectStore#get_if_exists`).
+        def read_metadata_from_bytes(bytes : Bytes) : FileMetaData
+          read_metadata(IO::Memory.new(bytes, writable: false))
+        end
+
         # Reads Parquet footer metadata using a streaming seekable IO (such as
-        # `RangeReadIO` on S3/HTTP) without downloading the full object.
+        # `RangeReadIO` on S3/HTTP or `CachingObjectStore`) without downloading
+        # the full object.
         def read_metadata(store : IOStore::ObjectStore, path : String) : FileMetaData
           io = store.open_read_io(path)
           begin
@@ -934,6 +942,19 @@ module Querious
           ensure
             io.close
           end
+        end
+
+        # Single-RPC/cached conditional Parquet footer load: returns `nil` if
+        # `path` does not exist instead of requiring a preceding `exists?` call.
+        def read_metadata_if_exists(store : IOStore::ObjectStore, path : String) : FileMetaData?
+          if store.is_a?(IOStore::MemoryObjectStore)
+            raw = store.get_if_exists(path)
+            return nil unless raw
+            return read_metadata_from_bytes(raw)
+          end
+          read_metadata(store, path)
+        rescue IOStore::NotFoundError | File::NotFoundError
+          nil
         end
 
         def read_column_chunk(
@@ -1196,8 +1217,8 @@ module Querious
         getter metadata : FileMetaData
         getter schema : Columnar::Schema
 
-        def initialize(@store : IOStore::ObjectStore, @path : String)
-          @metadata = Reader.read_metadata(@store, @path)
+        def initialize(@store : IOStore::ObjectStore, @path : String, metadata : FileMetaData? = nil)
+          @metadata = metadata || Reader.read_metadata(@store, @path)
           @schema = @metadata.to_querious_schema
         end
 
@@ -1247,6 +1268,7 @@ module Querious
         getter filters : Array(LogicalExpr)
         getter fetch : Int64?
         getter pruned_row_groups : Int32
+        getter partitions : Int32
 
         @active_row_groups : Array(RowGroupMeta)
 
@@ -1258,26 +1280,68 @@ module Querious
           @projection : Array(Int32)? = nil,
           @filters : Array(LogicalExpr) = [] of LogicalExpr,
           @fetch : Int64? = nil,
+          @partitions : Int32 = 1,
+          active_row_groups : Array(RowGroupMeta)? = nil,
+          pruned_row_groups : Int32? = nil,
         )
+          raise ArgumentError.new("ParquetScanExec partitions must be >= 1, got #{@partitions}") if @partitions < 1
           @schema = if proj = @projection
                       @full_schema.project(proj)
                     else
                       @full_schema
                     end
-          @active_row_groups = [] of RowGroupMeta
-          pruned = 0
-          @metadata.row_groups.each do |rg|
-            if RowGroupPruner.can_prune?(rg, @full_schema, @filters)
-              pruned += 1
-            else
-              @active_row_groups << rg
+          if precomputed = active_row_groups
+            @active_row_groups = precomputed
+            @pruned_row_groups = pruned_row_groups || 0
+          else
+            @active_row_groups = [] of RowGroupMeta
+            pruned = 0
+            @metadata.row_groups.each do |rg|
+              if RowGroupPruner.can_prune?(rg, @full_schema, @filters)
+                pruned += 1
+              else
+                @active_row_groups << rg
+              end
             end
+            @pruned_row_groups = pruned
           end
-          @pruned_row_groups = pruned
         end
 
         def boundedness : Boundedness
           Boundedness::Bounded
+        end
+
+        def output_partitioning : Partitioning
+          Partitioning::Unknown.new(@partitions)
+        end
+
+        def with_target_partitions(target_partitions : Int32) : ExecutionPlan
+          if @partitions == 1 && @fetch.nil? && @active_row_groups.size > 1 && target_partitions > 1
+            eff = Math.min(target_partitions, @active_row_groups.size)
+            ParquetScanExec.new(
+              @store,
+              @path,
+              @metadata,
+              @full_schema,
+              @projection,
+              @filters,
+              @fetch,
+              partitions: eff,
+              active_row_groups: @active_row_groups,
+              pruned_row_groups: @pruned_row_groups,
+            )
+          else
+            self
+          end
+        end
+
+        def estimated_row_count : Int64?
+          total = @active_row_groups.sum(&.num_rows)
+          if f = @fetch
+            Math.min(total, f)
+          else
+            total
+          end
         end
 
         def children : Array(ExecutionPlan)
@@ -1285,44 +1349,66 @@ module Querious
         end
 
         def execute(partition : Int32, context : TaskContext) : RecordBatchStream
+          if partition < 0 || partition >= @partitions
+            raise ArgumentError.new("ParquetScanExec partition #{partition} out of range 0...#{@partitions}")
+          end
+
           col_indices = @projection || (0...@full_schema.size).to_a
           pool = context.memory_pool
           store = @store
           path = @path
-          rgs = @active_row_groups
+          rgs = if @partitions == 1
+                  @active_row_groups
+                else
+                  total = @active_row_groups.size
+                  base = total // @partitions
+                  rem = total % @partitions
+                  start = partition * base + Math.min(partition, rem)
+                  len = base + (partition < rem ? 1 : 0)
+                  len > 0 ? @active_row_groups[start, len] : [] of RowGroupMeta
+                end
           full_schema = @full_schema
           out_schema = @schema
           fetch = @fetch
 
           ChannelBatchStream.spawn(out_schema, context) do |sender|
             emitted = 0_i64
-            store.open_read(path) do |io|
-              rgs.each do |rg|
-                break if sender.cancelled?
-                break if fetch && emitted >= fetch
+            unless rgs.empty?
+              store.open_read(path) do |io|
+                rgs.each do |rg|
+                  break if sender.cancelled?
+                  break if fetch && emitted >= fetch
 
-                cols = Array(Columnar::ColumnArray).new(col_indices.size)
-                begin
-                  col_indices.each do |ci|
-                    cols << Reader.read_column_chunk(io, rg.columns[ci], full_schema[ci], pool)
+                  cols = Array(Columnar::ColumnArray).new(col_indices.size)
+                  begin
+                    col_indices.each do |ci|
+                      cols << Reader.read_column_chunk(io, rg.columns[ci], full_schema[ci], pool)
+                    end
+                    batch = Columnar::RecordBatch.new(out_schema, cols, rg.num_rows.to_i32, nil)
+                  rescue ex
+                    cols.each(&.release)
+                    raise ex
                   end
-                  batch = Columnar::RecordBatch.new(out_schema, cols, rg.num_rows.to_i32, nil)
-                rescue ex
-                  cols.each(&.release)
-                  raise ex
-                end
 
-                if fetch
-                  rem = (fetch - emitted).to_i32
-                  if batch.row_count > rem
-                    sliced = batch.slice(0, rem)
+                  if fetch
+                    rem = (fetch - emitted).to_i32
+                    if batch.row_count > rem
+                      sliced = batch.slice(0, rem)
+                      batch.release
+                      batch = sliced
+                    end
+                  end
+
+                  begin
+                    context.record_scan_bytes!(ColumnarSpillCodec.estimate_batch_bytes(batch))
+                  rescue ex
                     batch.release
-                    batch = sliced
+                    raise ex
                   end
-                end
 
-                emitted += batch.row_count
-                break unless sender.send(batch)
+                  emitted += batch.row_count
+                  break unless sender.send(batch)
+                end
               end
             end
             sender.send(Watermark::MAX)
@@ -1331,6 +1417,7 @@ module Querious
 
         def describe(io : IO, indent : Int32 = 0) : Nil
           parts = ["ParquetScanExec: #{@path.inspect} row_groups=#{@active_row_groups.size}/#{@metadata.row_groups.size}"]
+          parts << "partitions=#{@partitions}" if @partitions > 1
           parts << "pruned=#{@pruned_row_groups}" if @pruned_row_groups > 0
           if proj = @projection
             parts << "projection=[#{proj.map { |i| @full_schema[i].name }.join(", ")}]"
