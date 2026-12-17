@@ -43,9 +43,11 @@ module Querious
 
       # Parquet encodings (parquet.thrift `enum Encoding`)
       enum Encoding : Int32
-        Plain     = 0
-        Rle       = 3
-        BitPacked = 4
+        Plain           = 0
+        PlainDictionary = 2
+        Rle             = 3
+        BitPacked       = 4
+        RleDictionary   = 8
       end
 
       # Parquet compression codecs (parquet.thrift `enum CompressionCodec`)
@@ -277,6 +279,7 @@ module Querious
         property total_compressed_size : Int64
         property data_page_offset : Int64
         property statistics : ColumnStatistics?
+        property dictionary_page_offset : Int64?
 
         def initialize(
           @physical_type : PhysicalType,
@@ -288,13 +291,14 @@ module Querious
           @total_compressed_size : Int64,
           @data_page_offset : Int64,
           @statistics : ColumnStatistics? = nil,
+          @dictionary_page_offset : Int64? = nil,
         )
         end
 
         def write_thrift(w : ThriftCompact::Writer) : Nil
           # ColumnChunk struct: field 2 = file_offset, field 3 = meta_data
           w.write_struct_begin
-          w.write_i64_field(2_i16, @data_page_offset)
+          w.write_i64_field(2_i16, @dictionary_page_offset || @data_page_offset)
           w.write_struct_field_begin(3_i16) # ColumnMetaData
           w.write_i32_field(1_i16, @physical_type.value)
           w.write_list_field_begin(2_i16, ThriftCompact::I32, @encodings.size)
@@ -306,6 +310,9 @@ module Querious
           w.write_i64_field(6_i16, @total_uncompressed_size)
           w.write_i64_field(7_i16, @total_compressed_size)
           w.write_i64_field(9_i16, @data_page_offset)
+          if dict_off = @dictionary_page_offset
+            w.write_i64_field(11_i16, dict_off)
+          end
           if st = @statistics
             w.write_field_header(12_i16, ThriftCompact::STRUCT)
             st.write_thrift(w)
@@ -323,6 +330,7 @@ module Querious
           uncomp = 0_i64
           comp = 0_i64
           offset = 0_i64
+          dict_offset : Int64? = nil
           stats : ColumnStatistics? = nil
 
           r.read_struct do |fid, wt|
@@ -341,6 +349,7 @@ module Querious
                 when  6 then uncomp = r.read_i64
                 when  7 then comp = r.read_i64
                 when  9 then offset = r.read_i64
+                when 11 then dict_offset = r.read_i64
                 when 12 then stats = ColumnStatistics.read_thrift(r)
                 else         r.skip(mwt)
                 end
@@ -350,7 +359,7 @@ module Querious
             end
           end
 
-          new(pt, encs, path, codec, num_vals, uncomp, comp, offset, stats)
+          new(pt, encs, path, codec, num_vals, uncomp, comp, offset, stats, dict_offset)
         end
       end
 
@@ -459,6 +468,12 @@ module Querious
         property encoding : Encoding
         property def_level_encoding : Encoding
         property rep_level_encoding : Encoding
+        # DataPageHeaderV2 fields
+        property num_nulls : Int32
+        property num_rows : Int32
+        property definition_levels_byte_length : Int32
+        property repetition_levels_byte_length : Int32
+        property? is_compressed : Bool
 
         def initialize(
           @uncompressed_page_size : Int32,
@@ -468,6 +483,11 @@ module Querious
           @encoding : Encoding = Encoding::Plain,
           @def_level_encoding : Encoding = Encoding::Rle,
           @rep_level_encoding : Encoding = Encoding::Rle,
+          @num_nulls : Int32 = 0,
+          @num_rows : Int32 = 0,
+          @definition_levels_byte_length : Int32 = 0,
+          @repetition_levels_byte_length : Int32 = 0,
+          @is_compressed : Bool = true,
         )
         end
 
@@ -476,13 +496,33 @@ module Querious
           w.write_i32_field(1_i16, @page_type.value)
           w.write_i32_field(2_i16, @uncompressed_page_size)
           w.write_i32_field(3_i16, @compressed_page_size)
-          # DataPageHeader (field 5)
-          w.write_struct_field_begin(5_i16)
-          w.write_i32_field(1_i16, @num_values)
-          w.write_i32_field(2_i16, @encoding.value)
-          w.write_i32_field(3_i16, @def_level_encoding.value)
-          w.write_i32_field(4_i16, @rep_level_encoding.value)
-          w.write_struct_end
+          case @page_type
+          when .dictionary_page?
+            # DictionaryPageHeader (field 7)
+            w.write_struct_field_begin(7_i16)
+            w.write_i32_field(1_i16, @num_values)
+            w.write_i32_field(2_i16, @encoding.value)
+            w.write_struct_end
+          when .data_page_v2?
+            # DataPageHeaderV2 (field 8)
+            w.write_struct_field_begin(8_i16)
+            w.write_i32_field(1_i16, @num_values)
+            w.write_i32_field(2_i16, @num_nulls)
+            w.write_i32_field(3_i16, @num_rows == 0 ? @num_values : @num_rows)
+            w.write_i32_field(4_i16, @encoding.value)
+            w.write_i32_field(5_i16, @definition_levels_byte_length)
+            w.write_i32_field(6_i16, @repetition_levels_byte_length)
+            w.write_bool_field(7_i16, @is_compressed)
+            w.write_struct_end
+          else
+            # DataPageHeader (field 5)
+            w.write_struct_field_begin(5_i16)
+            w.write_i32_field(1_i16, @num_values)
+            w.write_i32_field(2_i16, @encoding.value)
+            w.write_i32_field(3_i16, @def_level_encoding.value)
+            w.write_i32_field(4_i16, @rep_level_encoding.value)
+            w.write_struct_end
+          end
           w.write_struct_end
         end
 
@@ -494,6 +534,11 @@ module Querious
           enc = Encoding::Plain
           dl = Encoding::Rle
           rl = Encoding::Rle
+          nn = 0
+          nr = 0
+          def_len = 0
+          rep_len = 0
+          is_comp = true
 
           r.read_struct do |fid, wt|
             case fid
@@ -510,12 +555,33 @@ module Querious
                 else        r.skip(dwt)
                 end
               end
+            when 7 # DictionaryPageHeader
+              r.read_struct do |dfid, dwt|
+                case dfid
+                when 1 then nv = r.read_i32
+                when 2 then enc = Encoding.from_value?(r.read_i32) || Encoding::Plain
+                else        r.skip(dwt)
+                end
+              end
+            when 8 # DataPageHeaderV2
+              r.read_struct do |dfid, dwt|
+                case dfid
+                when 1 then nv = r.read_i32
+                when 2 then nn = r.read_i32
+                when 3 then nr = r.read_i32
+                when 4 then enc = Encoding.from_value?(r.read_i32) || Encoding::Plain
+                when 5 then def_len = r.read_i32
+                when 6 then rep_len = r.read_i32
+                when 7 then is_comp = (dwt == ThriftCompact::BOOLEAN_TRUE)
+                else        r.skip(dwt)
+                end
+              end
             else
               r.skip(wt)
             end
           end
 
-          new(uncomp, comp, nv, pt, enc, dl, rl)
+          new(uncomp, comp, nv, pt, enc, dl, rl, nn, nr, def_len, rep_len, is_comp)
         end
       end
     end

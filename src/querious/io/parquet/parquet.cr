@@ -1,6 +1,7 @@
 require "compress/gzip"
 require "json"
 require "./metadata"
+require "./codecs"
 require "querious-engine"
 
 module Querious
@@ -48,7 +49,13 @@ module Querious
           byte_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
           raw = Bytes.new(byte_len)
           io.read_fully(raw) if byte_len > 0
+          decode_raw(raw, num_values, pool)
+        end
 
+        # Decodes raw (unprefixed, e.g. DataPageV2) RLE / Bit-Packed definition levels.
+        # Returns `{validity_bitmap, non_null_count}`.
+        def decode_raw(raw : Bytes, num_values : Int32, pool : Columnar::MemoryPool) : {Columnar::ValidityBitmap?, Int32}
+          byte_len = raw.size
           r = IO::Memory.new(raw, writable: false)
           vb = Columnar::ValidityBitmapBuilder.new(num_values, pool: pool)
           decoded = 0
@@ -83,10 +90,90 @@ module Querious
               end
             end
 
+            while decoded < num_values
+              vb.append(false)
+              decoded += 1
+            end
+
             {vb.finish, valid_count}
           rescue ex
             vb.release
             raise ex
+          end
+        end
+
+        # Decodes arbitrary bit-width RLE/Bit-Packed hybrid dictionary indices
+        # (`PLAIN_DICTIONARY` / `RLE_DICTIONARY` payload after the 1-byte bit_width).
+        def decode_rle_hybrid_indices(io : IO, bit_width : Int32, count : Int32) : Array(UInt32)
+          result = Array(UInt32).new(count)
+          return result if count <= 0
+          if bit_width == 0
+            count.times { result << 0_u32 }
+            return result
+          end
+
+          byte_width = (bit_width + 7) // 8
+          mask = bit_width == 32 ? 0xFFFF_FFFF_u64 : ((1_u64 << bit_width) - 1_u64)
+
+          while result.size < count
+            header = read_uvarint(io)
+            if (header & 1_u64) == 0_u64
+              # RLE run
+              run_len = (header >> 1).to_i32
+              val = 0_u32
+              byte_width.times do |k|
+                b = io.read_byte || 0_u8
+                val |= (b.to_u32 << (k * 8))
+              end
+              take = Math.min(run_len, count - result.size)
+              take.times { result << val }
+            else
+              # Bit-packed run: (header >> 1) groups of 8 values
+              groups = (header >> 1).to_i32
+              num_bytes = groups * bit_width
+              buf = Bytes.new(num_bytes)
+              io.read_fully(buf) if num_bytes > 0
+              bit_pos = 0
+              total_vals = groups * 8
+              total_vals.times do
+                break if result.size >= count
+                val = 0_u64
+                bits_read = 0
+                while bits_read < bit_width
+                  byte_idx = bit_pos >> 3
+                  bit_off = bit_pos & 7
+                  avail = Math.min(8 - bit_off, bit_width - bits_read)
+                  chunk = ((buf[byte_idx].to_u64 >> bit_off) & ((1_u64 << avail) - 1_u64))
+                  val |= (chunk << bits_read)
+                  bit_pos += avail
+                  bits_read += avail
+                end
+                result << (val & mask).to_u32
+              end
+            end
+          end
+
+          result
+        end
+
+        # Encodes dictionary indices in Parquet RLE/Bit-Packed hybrid format
+        # (leading 1-byte `bit_width` followed by RLE runs).
+        def encode_rle_hybrid_indices(indices : Array(UInt32), bit_width : Int32, io : IO) : Nil
+          io.write_byte(bit_width.to_u8)
+          return if indices.empty? || bit_width == 0
+          byte_width = (bit_width + 7) // 8
+          i = 0
+          while i < indices.size
+            val = indices[i]
+            run_len = 1
+            while i + run_len < indices.size && indices[i + run_len] == val
+              run_len += 1
+            end
+            write_uvarint(io, run_len.to_u64 << 1)
+            byte_width.times do |k|
+              io.write_byte(((val >> (k * 8)) & 0xFF_u32).to_u8)
+            end
+            i += run_len
           end
         end
 
@@ -551,12 +638,28 @@ module Querious
           schema : Columnar::Schema,
           expr : LogicalExpr,
         ) : Bool
-          return false unless expr.is_a?(BinaryExpr) && expr.op.comparison?
-          return false unless expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
+          return false unless expr.is_a?(BinaryExpr)
+          if expr.op.and?
+            return filter_prunes_rg?(rg, schema, expr.left) || filter_prunes_rg?(rg, schema, expr.right)
+          end
+          return false unless expr.op.comparison?
 
-          col_name = expr.left.as(ColumnExpr).name
-          lit = expr.right.as(LiteralExpr).value
-          return false if lit.null?
+          col_name : String? = nil
+          lit : ScalarValue? = nil
+          op = expr.op
+
+          if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
+            col_name = expr.left.as(ColumnExpr).name
+            lit = expr.right.as(LiteralExpr).value
+          elsif expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr)
+            col_name = expr.right.as(ColumnExpr).name
+            lit = expr.left.as(LiteralExpr).value
+            op = flip_op(op)
+          else
+            return false
+          end
+
+          return false if lit.nil? || lit.null?
 
           col_idx = schema.index_of?(col_name)
           return false unless col_idx
@@ -569,31 +672,73 @@ module Querious
           dt = schema[col_idx].data_type
           case dt.kind
           when .int64?, .timestamp?, .duration?
+            return false if min_b.size < 8 || max_b.size < 8
             rg_min = IO::ByteFormat::LittleEndian.decode(Int64, min_b)
             rg_max = IO::ByteFormat::LittleEndian.decode(Int64, max_b)
             val = lit.cast_to(Columnar::DataType.int64).value.as(Int64)
-            prune_range?(rg_min, rg_max, val, expr.op)
-          when .int32?, .date32?
-            rg_min = IO::ByteFormat::LittleEndian.decode(Int32, min_b)
-            rg_max = IO::ByteFormat::LittleEndian.decode(Int32, max_b)
-            val = lit.cast_to(Columnar::DataType.int32).value.as(Int32)
-            prune_range?(rg_min, rg_max, val, expr.op)
+            prune_range?(rg_min, rg_max, val, op)
+          when .uint64?
+            return false if min_b.size < 8 || max_b.size < 8
+            rg_min = IO::ByteFormat::LittleEndian.decode(UInt64, min_b)
+            rg_max = IO::ByteFormat::LittleEndian.decode(UInt64, max_b)
+            val = lit.cast_to(Columnar::DataType.uint64).value.as(UInt64)
+            prune_range?(rg_min, rg_max, val, op)
+          when .int8?, .int16?, .int32?, .date32?
+            return false if min_b.size < 4 || max_b.size < 4
+            rg_min = IO::ByteFormat::LittleEndian.decode(Int32, min_b).to_i64
+            rg_max = IO::ByteFormat::LittleEndian.decode(Int32, max_b).to_i64
+            val = lit.cast_to(Columnar::DataType.int64).value.as(Int64)
+            prune_range?(rg_min, rg_max, val, op)
+          when .uint8?, .uint16?, .uint32?
+            return false if min_b.size < 4 || max_b.size < 4
+            rg_min = IO::ByteFormat::LittleEndian.decode(UInt32, min_b).to_u64
+            rg_max = IO::ByteFormat::LittleEndian.decode(UInt32, max_b).to_u64
+            val = lit.cast_to(Columnar::DataType.uint64).value.as(UInt64)
+            prune_range?(rg_min, rg_max, val, op)
+          when .float32?
+            return false if min_b.size < 4 || max_b.size < 4
+            rg_min = IO::ByteFormat::LittleEndian.decode(Float32, min_b).to_f64
+            rg_max = IO::ByteFormat::LittleEndian.decode(Float32, max_b).to_f64
+            return false if rg_min.nan? || rg_max.nan?
+            val = lit.cast_to(Columnar::DataType.float64).value.as(Float64)
+            return false if val.nan?
+            prune_range?(rg_min, rg_max, val, op)
           when .float64?
+            return false if min_b.size < 8 || max_b.size < 8
             rg_min = IO::ByteFormat::LittleEndian.decode(Float64, min_b)
             rg_max = IO::ByteFormat::LittleEndian.decode(Float64, max_b)
+            return false if rg_min.nan? || rg_max.nan?
             val = lit.cast_to(Columnar::DataType.float64).value.as(Float64)
-            prune_range?(rg_min, rg_max, val, expr.op)
+            return false if val.nan?
+            prune_range?(rg_min, rg_max, val, op)
+          when .boolean?
+            return false if min_b.empty? || max_b.empty?
+            rg_min = min_b[0] != 0_u8 ? 1 : 0
+            rg_max = max_b[0] != 0_u8 ? 1 : 0
+            bval = lit.value.as?(Bool)
+            return false if bval.nil?
+            prune_range?(rg_min, rg_max, bval ? 1 : 0, op)
           when .utf8_view?
             rg_min = String.new(min_b)
             rg_max = String.new(max_b)
             val = lit.value.as?(String)
             return false unless val
-            prune_range?(rg_min, rg_max, val, expr.op)
+            prune_range?(rg_min, rg_max, val, op)
           else
             false
           end
         rescue CastError
           false
+        end
+
+        private def flip_op(op : BinaryOp) : BinaryOp
+          case op
+          when .lt?  then BinaryOp::Gt
+          when .lte? then BinaryOp::Gte
+          when .gt?  then BinaryOp::Lt
+          when .gte? then BinaryOp::Lte
+          else            op
+          end
         end
 
         private def prune_range?(rg_min, rg_max, val, op : BinaryOp) : Bool
@@ -748,10 +893,14 @@ module Querious
           case codec
           when .uncompressed?
             raw
+          when .snappy?
+            SnappyCodec.compress(raw)
           when .gzip?
             buf = IO::Memory.new
             Compress::Gzip::Writer.open(buf) { |gz| gz.write(raw) }
             buf.to_slice
+          when .zstd?
+            ZstdCodec.compress(raw)
           else
             raise UnsupportedError.new("Parquet writer compression #{codec} not supported yet")
           end
@@ -776,30 +925,243 @@ module Querious
           FileMetaData.read_thrift(ThriftCompact::Reader.new(IO::Memory.new(footer_bytes, writable: false)))
         end
 
+        # Reads Parquet footer metadata using a streaming seekable IO (such as
+        # `RangeReadIO` on S3/HTTP) without downloading the full object.
+        def read_metadata(store : IOStore::ObjectStore, path : String) : FileMetaData
+          io = store.open_read_io(path)
+          begin
+            read_metadata(io)
+          ensure
+            io.close
+          end
+        end
+
         def read_column_chunk(
           io : IO,
           chunk : ColumnChunkMeta,
           field : Columnar::Field,
           pool : Columnar::MemoryPool,
         ) : Columnar::ColumnArray
-          io.seek(chunk.data_page_offset, IO::Seek::Set)
-          header = PageHeader.read_thrift(ThriftCompact::Reader.new(io))
-          raise UnsupportedError.new("Unsupported Parquet page type #{header.page_type}") unless header.page_type.data_page?
-
-          comp_bytes = Bytes.new(header.compressed_page_size)
-          io.read_fully(comp_bytes) if header.compressed_page_size > 0
-          page_bytes = decompress(comp_bytes, chunk.codec, header.uncompressed_page_size)
-          page_io = IO::Memory.new(page_bytes, writable: false)
-
-          validity : Columnar::ValidityBitmap? = nil
-          if field.nullable?
-            validity, _ = RleDefLevels.decode(page_io, header.num_values, pool)
-          end
+          dict_values : Columnar::ColumnArray? = nil
+          parts = [] of Columnar::ColumnArray
+          total_read = 0_i64
 
           begin
-            PlainCodec.decode_column(page_io, field.data_type, header.num_values, validity, pool)
+            if dict_off = chunk.dictionary_page_offset
+              if dict_off >= 0_i64 && dict_off < chunk.data_page_offset
+                io.seek(dict_off, IO::Seek::Set)
+                d_header = PageHeader.read_thrift(ThriftCompact::Reader.new(io))
+                if d_header.page_type.dictionary_page?
+                  dict_values = decode_dictionary_page(io, d_header, chunk.codec, field.data_type, pool)
+                end
+              end
+            end
+
+            io.seek(chunk.data_page_offset, IO::Seek::Set)
+            while total_read < chunk.num_values
+              header = PageHeader.read_thrift(ThriftCompact::Reader.new(io))
+              case header.page_type
+              when .dictionary_page?
+                dict_values.try(&.release)
+                dict_values = decode_dictionary_page(io, header, chunk.codec, field.data_type, pool)
+              when .data_page?
+                comp_bytes = Bytes.new(header.compressed_page_size)
+                io.read_fully(comp_bytes) if header.compressed_page_size > 0
+                page_bytes = decompress(comp_bytes, chunk.codec, header.uncompressed_page_size)
+                page_io = IO::Memory.new(page_bytes, writable: false)
+
+                v1_validity : Columnar::ValidityBitmap? = nil
+                v1_non_null = header.num_values
+                if field.nullable?
+                  v1_validity, v1_non_null = RleDefLevels.decode(page_io, header.num_values, pool)
+                end
+
+                parts << decode_page_values(page_io, header.encoding, field.data_type, header.num_values, v1_non_null, v1_validity, dict_values, pool)
+                total_read += header.num_values.to_i64
+              when .data_page_v2?
+                rep_len = header.repetition_levels_byte_length
+                def_len = header.definition_levels_byte_length
+                if rep_len > 0
+                  rep_skip = Bytes.new(rep_len)
+                  io.read_fully(rep_skip)
+                end
+
+                v2_validity : Columnar::ValidityBitmap? = nil
+                v2_non_null = header.num_values
+                if def_len > 0
+                  def_raw = Bytes.new(def_len)
+                  io.read_fully(def_raw)
+                  if field.nullable?
+                    v2_validity, v2_non_null = RleDefLevels.decode_raw(def_raw, header.num_values, pool)
+                  end
+                elsif field.nullable? && header.num_nulls > 0
+                  # All-null edge case with zero-length def levels
+                  vb = Columnar::ValidityBitmapBuilder.new(header.num_values, pool: pool)
+                  header.num_values.times { vb.append(false) }
+                  v2_validity = vb.finish
+                  v2_non_null = 0
+                end
+
+                val_comp_len = header.compressed_page_size - rep_len - def_len
+                val_uncomp_len = header.uncompressed_page_size - rep_len - def_len
+                val_bytes = Bytes.new(Math.max(val_comp_len, 0))
+                io.read_fully(val_bytes) if val_comp_len > 0
+                decoded_val_bytes = if header.is_compressed? && !chunk.codec.uncompressed?
+                                      decompress(val_bytes, chunk.codec, Math.max(val_uncomp_len, 0))
+                                    else
+                                      val_bytes
+                                    end
+                val_io = IO::Memory.new(decoded_val_bytes, writable: false)
+
+                parts << decode_page_values(val_io, header.encoding, field.data_type, header.num_values, v2_non_null, v2_validity, dict_values, pool)
+                total_read += header.num_values.to_i64
+              else
+                raise UnsupportedError.new("Unsupported Parquet page type #{header.page_type}")
+              end
+            end
+
+            if parts.empty?
+              PlainCodec.decode_column(IO::Memory.new(Bytes.empty, writable: false), field.data_type, 0, nil, pool)
+            elsif parts.size == 1
+              arr = parts.pop
+              arr
+            else
+              merged = Columnar::Kernels.concat_arrays(parts, pool)
+              parts.each(&.release)
+              parts.clear
+              merged
+            end
+          rescue ex
+            parts.each(&.release)
+            raise ex
+          ensure
+            dict_values.try(&.release)
+          end
+        end
+
+        private def decode_dictionary_page(
+          io : IO,
+          header : PageHeader,
+          codec : Compression,
+          dt : Columnar::DataType,
+          pool : Columnar::MemoryPool,
+        ) : Columnar::ColumnArray
+          comp_bytes = Bytes.new(header.compressed_page_size)
+          io.read_fully(comp_bytes) if header.compressed_page_size > 0
+          raw = decompress(comp_bytes, codec, header.uncompressed_page_size)
+          PlainCodec.decode_column(IO::Memory.new(raw, writable: false), dt, header.num_values, nil, pool)
+        end
+
+        private def decode_page_values(
+          page_io : IO,
+          encoding : Encoding,
+          dt : Columnar::DataType,
+          num_values : Int32,
+          non_null_count : Int32,
+          validity : Columnar::ValidityBitmap?,
+          dict_values : Columnar::ColumnArray?,
+          pool : Columnar::MemoryPool,
+        ) : Columnar::ColumnArray
+          begin
+            case encoding
+            when .plain?
+              PlainCodec.decode_column(page_io, dt, num_values, validity, pool)
+            when .plain_dictionary?, .rle_dictionary?
+              dict = dict_values || raise Error.new("Parquet dictionary-encoded page missing DictionaryPage")
+              bit_width = (page_io.read_byte || 0_u8).to_i32
+              indices = RleDefLevels.decode_rle_hybrid_indices(page_io, bit_width, non_null_count)
+              gather_dictionary_values(dict, indices, dt, num_values, validity, pool)
+            else
+              raise UnsupportedError.new("Unsupported Parquet page encoding #{encoding}")
+            end
           rescue ex
             validity.try(&.release)
+            raise ex
+          end
+        end
+
+        private def gather_dictionary_values(
+          dict : Columnar::ColumnArray,
+          indices : Array(UInt32),
+          dt : Columnar::DataType,
+          num_values : Int32,
+          validity : Columnar::ValidityBitmap?,
+          pool : Columnar::MemoryPool,
+        ) : Columnar::ColumnArray
+          case dict
+          when Columnar::Int8Array    then gather_dict_prim(dict, Int8, indices, dt, num_values, validity, pool)
+          when Columnar::Int16Array   then gather_dict_prim(dict, Int16, indices, dt, num_values, validity, pool)
+          when Columnar::Int32Array   then gather_dict_prim(dict, Int32, indices, dt, num_values, validity, pool)
+          when Columnar::Int64Array   then gather_dict_prim(dict, Int64, indices, dt, num_values, validity, pool)
+          when Columnar::UInt8Array   then gather_dict_prim(dict, UInt8, indices, dt, num_values, validity, pool)
+          when Columnar::UInt16Array  then gather_dict_prim(dict, UInt16, indices, dt, num_values, validity, pool)
+          when Columnar::UInt32Array  then gather_dict_prim(dict, UInt32, indices, dt, num_values, validity, pool)
+          when Columnar::UInt64Array  then gather_dict_prim(dict, UInt64, indices, dt, num_values, validity, pool)
+          when Columnar::Float32Array then gather_dict_prim(dict, Float32, indices, dt, num_values, validity, pool)
+          when Columnar::Float64Array then gather_dict_prim(dict, Float64, indices, dt, num_values, validity, pool)
+          when Columnar::BooleanArray
+            words = Columnar::ValidityBitmap.words_for_bits(num_values)
+            val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+            dst = val_buf.data_ptr
+            idx_pos = 0
+            num_values.times do |i|
+              next if validity && validity.null?(i)
+              di = indices[idx_pos].to_i32
+              idx_pos += 1
+              if dict.raw_value(di)
+                dst[i >> 3] |= (1_u8 << (i & 7))
+              end
+            end
+            Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, num_values), validity, num_values)
+          when Columnar::Utf8ViewArray
+            builder = Columnar::Utf8ViewArrayBuilder.new(num_values, pool: pool)
+            begin
+              idx_pos = 0
+              num_values.times do |i|
+                if validity && validity.null?(i)
+                  builder.append_null
+                else
+                  di = indices[idx_pos].to_i32
+                  idx_pos += 1
+                  builder.append_bytes(dict.raw_bytes(di))
+                end
+              end
+              validity.try(&.release)
+              builder.finish
+            rescue ex
+              builder.release
+              raise ex
+            end
+          else
+            raise UnsupportedError.new("Unsupported Parquet dictionary value type #{dict.class}")
+          end
+        end
+
+        private def gather_dict_prim(
+          dict : Columnar::PrimitiveArray(T),
+          type : T.class,
+          indices : Array(UInt32),
+          dt : Columnar::DataType,
+          num_values : Int32,
+          validity : Columnar::ValidityBitmap?,
+          pool : Columnar::MemoryPool,
+        ) : Columnar::PrimitiveArray(T) forall T
+          buf = Columnar::AlignedBuffer.allocate(num_values * sizeof(T), pool: pool, zero: true)
+          dst = buf.as_ptr(T)
+          src = dict.values_ptr
+          dict_len = dict.length
+          begin
+            idx_pos = 0
+            num_values.times do |i|
+              next if validity && validity.null?(i)
+              di = indices[idx_pos].to_i32
+              idx_pos += 1
+              raise Error.new("Parquet dictionary index #{di} out of bounds (#{dict_len})") if di < 0 || di >= dict_len
+              dst[i] = src[di]
+            end
+            Columnar::PrimitiveArray(T).new(buf, num_values, validity, dt)
+          rescue ex
+            buf.release
             raise ex
           end
         end
@@ -808,12 +1170,16 @@ module Querious
           case codec
           when .uncompressed?
             bytes
+          when .snappy?
+            SnappyCodec.decompress(bytes)
           when .gzip?
             buf = IO::Memory.new(uncompressed_size)
             Compress::Gzip::Reader.open(IO::Memory.new(bytes, writable: false)) do |gz|
               IO.copy(gz, buf)
             end
             buf.to_slice
+          when .zstd?
+            ZstdCodec.decompress(bytes, uncompressed_size)
           else
             raise UnsupportedError.new("Parquet reader compression #{codec} not supported yet")
           end
@@ -831,7 +1197,7 @@ module Querious
         getter schema : Columnar::Schema
 
         def initialize(@store : IOStore::ObjectStore, @path : String)
-          @metadata = @store.open_read(@path) { |io| Reader.read_metadata(io) }
+          @metadata = Reader.read_metadata(@store, @path)
           @schema = @metadata.to_querious_schema
         end
 
@@ -839,14 +1205,27 @@ module Querious
           Boundedness::Bounded
         end
 
+        def statistics : TableStatistics?
+          TableStatistics.new(row_count: @metadata.num_rows)
+        end
+
         def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
           filters.map do |f|
-            if f.is_a?(BinaryExpr) && f.op.comparison? && f.left.is_a?(ColumnExpr) && f.right.is_a?(LiteralExpr)
+            if prunable_filter?(f)
               FilterPushdown::Inexact
             else
               FilterPushdown::Unsupported
             end
           end
+        end
+
+        private def prunable_filter?(expr : LogicalExpr) : Bool
+          return false unless expr.is_a?(BinaryExpr)
+          return prunable_filter?(expr.left) || prunable_filter?(expr.right) if expr.op.and?
+          expr.op.comparison? && (
+            (expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)) ||
+              (expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr))
+          )
         end
 
         def scan(
