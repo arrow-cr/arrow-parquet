@@ -2128,16 +2128,25 @@ module Querious
       module Reader
         extend self
 
+        MAX_FOOTER_BYTES = 64 * 1024 * 1024
+        MAX_PAGE_BYTES   = 256 * 1024 * 1024
+
         def read_metadata(io : IO) : FileMetaData
           # Parquet layout: PAR1 ... [FileMetaData] [4-byte LE footer len] PAR1
-          io.seek(-8, IO::Seek::End)
+          io.seek(0, IO::Seek::End)
+          file_size = io.pos.to_i64
+          raise Error.new("Parquet file too small (#{file_size} bytes)") if file_size < 12_i64
+
+          io.seek(file_size - 8_i64, IO::Seek::Set)
           footer_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
           magic = Bytes.new(4)
           io.read_fully(magic)
           raise Error.new("Invalid Parquet trailing magic") unless magic == MAGIC
-          raise Error.new("Invalid Parquet footer length: #{footer_len}") if footer_len < 0
+          if footer_len < 0 || footer_len > MAX_FOOTER_BYTES || footer_len.to_i64 > file_size - 12_i64
+            raise Error.new("Invalid Parquet footer length: #{footer_len} (file_size=#{file_size})")
+          end
 
-          io.seek(-(8 + footer_len), IO::Seek::End)
+          io.seek(file_size - 8_i64 - footer_len.to_i64, IO::Seek::Set)
           footer_bytes = Bytes.new(footer_len)
           io.read_fully(footer_bytes)
           FileMetaData.read_thrift(ThriftCompact::Reader.new(IO::Memory.new(footer_bytes, writable: false)))
@@ -2180,15 +2189,17 @@ module Querious
           property zstd_dctx : LibParquetZstd::DCtx? = nil
 
           def read_slice(io : IO, len : Int32) : Bytes
-            return Bytes.empty if len <= 0
+            raise Error.new("Invalid Parquet page slice length: #{len}") if len < 0 || len > MAX_PAGE_BYTES
+            return Bytes.empty if len == 0
             if io.is_a?(IO::Memory)
               pos = io.pos
-              raise IO::EOFError.new if pos + len > io.bytesize
+              raise IO::EOFError.new if len.to_i64 > (io.bytesize - pos).to_i64
               io.pos = pos + len
               return Bytes.new(io.buffer + pos, len)
             end
             if @comp_buf.size < len
-              @comp_buf = Bytes.new(Math.max(len, @comp_buf.size * 2))
+              doubled = Math.min(@comp_buf.size.to_i64 * 2_i64, MAX_PAGE_BYTES.to_i64).to_i32
+              @comp_buf = Bytes.new(Math.max(len, doubled))
             end
             slice = @comp_buf[0, len]
             io.read_fully(slice)
@@ -2196,21 +2207,35 @@ module Querious
           end
 
           def decompress(bytes : Bytes, codec : Compression, uncompressed_size : Int32) : Bytes
+            if uncompressed_size < 0 || uncompressed_size > MAX_PAGE_BYTES
+              raise Error.new("Invalid Parquet uncompressed page size: #{uncompressed_size}")
+            end
             case codec
             when .uncompressed?
               bytes
             when .snappy?
               SnappyCodec.decompress(bytes)
             when .gzip?
-              buf = IO::Memory.new(uncompressed_size)
+              buf = IO::Memory.new(Math.min(uncompressed_size, 65_536))
+              chunk = Bytes.new(16_384)
+              total = 0_i64
               Compress::Gzip::Reader.open(IO::Memory.new(bytes, writable: false)) do |gz|
-                IO.copy(gz, buf)
+                loop do
+                  n = gz.read(chunk)
+                  break if n == 0
+                  total += n.to_i64
+                  if total > MAX_PAGE_BYTES.to_i64
+                    raise Error.new("Decompressed Parquet gzip page exceeds limit #{MAX_PAGE_BYTES}")
+                  end
+                  buf.write(chunk[0, n])
+                end
               end
               buf.to_slice
             when .zstd?
               return Bytes.empty if uncompressed_size == 0
               if @decomp_buf.size < uncompressed_size
-                @decomp_buf = Bytes.new(Math.max(uncompressed_size, @decomp_buf.size * 2))
+                doubled = Math.min(@decomp_buf.size.to_i64 * 2_i64, MAX_PAGE_BYTES.to_i64).to_i32
+                @decomp_buf = Bytes.new(Math.max(uncompressed_size, doubled))
               end
               dctx = @zstd_dctx ||= ZstdCodec.acquire_dctx
               written = ZstdCodec.decompress_with_ctx(dctx, bytes, @decomp_buf[0, uncompressed_size])
@@ -2295,12 +2320,17 @@ module Querious
 
                 val_comp_len = header.compressed_page_size - rep_len - def_len
                 val_uncomp_len = header.uncompressed_page_size - rep_len - def_len
-                val_bytes = sc.read_slice(io, Math.max(val_comp_len, 0))
-                decoded_val_bytes = if header.is_compressed? && !chunk.codec.uncompressed?
-                                      sc.decompress(val_bytes, chunk.codec, Math.max(val_uncomp_len, 0))
-                                    else
-                                      val_bytes
-                                    end
+                decoded_val_bytes = begin
+                  val_bytes = sc.read_slice(io, Math.max(val_comp_len, 0))
+                  if header.is_compressed? && !chunk.codec.uncompressed?
+                    sc.decompress(val_bytes, chunk.codec, Math.max(val_uncomp_len, 0))
+                  else
+                    val_bytes
+                  end
+                rescue ex
+                  v2_validity.try(&.release)
+                  raise ex
+                end
 
                 parts << decode_page_values_bytes(decoded_val_bytes, header.encoding, field.data_type, header.num_values, v2_non_null, v2_validity, dict_values, pool)
                 total_read += header.num_values.to_i64
