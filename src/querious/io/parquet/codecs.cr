@@ -155,8 +155,8 @@ module Querious
       module SnappyCodec
         extend self
 
-        HASH_BITS = 14
-        HASH_SIZE = 1 << HASH_BITS
+        HASH_BITS       = 14
+        HASH_SIZE       = 1 << HASH_BITS
         MAX_COPY_OFFSET = 65_535
 
         def decompress(src : Bytes) : Bytes

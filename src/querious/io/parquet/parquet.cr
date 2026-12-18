@@ -980,10 +980,10 @@ module Querious
                           [] of Columnar::AlignedBuffer
                         end
             col : Columnar::ColumnArray = if dt.kind.binary_view?
-                                            SchemaEvolution::BinaryViewNullArray.new(views_buf, data_bufs, num_values, validity)
-                                          else
-                                            Columnar::Utf8ViewArray.new(views_buf, data_bufs, num_values, validity)
-                                          end
+              SchemaEvolution::BinaryViewNullArray.new(views_buf, data_bufs, num_values, validity)
+            else
+              Columnar::Utf8ViewArray.new(views_buf, data_bufs, num_values, validity)
+            end
             {col, pos}
           rescue ex
             data_builder.try(&.release)
