@@ -14,6 +14,13 @@ module Querious
 
         # Writes 4-byte LE length prefix + RLE-encoded definition levels (`1` = valid, `0` = null).
         def encode(col : Columnar::ColumnArray, io : IO) : Nil
+          bytes = encode_raw(col)
+          io.write_bytes(bytes.size.to_i32, IO::ByteFormat::LittleEndian)
+          io.write(bytes) if bytes.size > 0
+        end
+
+        # Returns raw (unprefixed, e.g. DataPageV2) RLE-encoded definition levels (`1` = valid, `0` = null).
+        def encode_raw(col : Columnar::ColumnArray) : Bytes
           len = col.length
           payload = IO::Memory.new
           if len > 0
@@ -37,10 +44,7 @@ module Querious
               write_rle_run(payload, run_len, cur_val)
             end
           end
-
-          bytes = payload.to_slice
-          io.write_bytes(bytes.size.to_i32, IO::ByteFormat::LittleEndian)
-          io.write(bytes) if bytes.size > 0
+          payload.to_slice
         end
 
         # Decodes 4-byte LE length-prefixed RLE / Bit-Packed definition levels into a `ValidityBitmap?`.
@@ -160,7 +164,7 @@ module Querious
         # (leading 1-byte `bit_width` followed by RLE runs).
         def encode_rle_hybrid_indices(indices : Array(UInt32), bit_width : Int32, io : IO) : Nil
           io.write_byte(bit_width.to_u8)
-          return if indices.empty? || bit_width == 0
+          return if indices.empty?
           byte_width = (bit_width + 7) // 8
           i = 0
           while i < indices.size
@@ -333,7 +337,7 @@ module Querious
               bit_pos += 1
             end
             Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, num_values), validity, num_values)
-          when .utf8_view?
+          when .utf8_view?, .binary_view?
             builder = Columnar::Utf8ViewArrayBuilder.new(num_values, pool: pool)
             begin
               num_values.times do |i|
@@ -351,7 +355,21 @@ module Querious
                 end
               end
               validity.try(&.release)
-              builder.finish
+              utf8 = builder.finish
+              if dt.kind.binary_view?
+                begin
+                  SchemaEvolution::BinaryViewNullArray.new(
+                    utf8.views.retain,
+                    utf8.data_buffers.map(&.retain),
+                    utf8.length,
+                    utf8.validity.try(&.retain),
+                  )
+                ensure
+                  utf8.release
+                end
+              else
+                utf8
+              end
             rescue ex
               builder.release
               raise ex
@@ -753,13 +771,207 @@ module Querious
         end
       end
 
+      # Dictionary encoder returning `{dict_plain_bytes, dict_count, indices, stats}`,
+      # or `nil` when dictionary encoding is not applicable (e.g., Boolean, List, or all-null).
+      module DictionaryEncoder
+        extend self
+
+        def encode_column(col : Columnar::ColumnArray) : {Bytes, Int32, Array(UInt32), ColumnStatistics}?
+          len = col.length
+          null_c = col.null_count.to_i64
+          return nil if len == 0 || null_c == len.to_i64
+
+          case col
+          when Columnar::Int8Array
+            encode_int_as_i32(col, null_c)
+          when Columnar::Int16Array
+            encode_int_as_i32(col, null_c)
+          when Columnar::Int32Array
+            encode_prim(col, Int32, null_c)
+          when Columnar::Int64Array
+            encode_prim(col, Int64, null_c)
+          when Columnar::UInt8Array
+            encode_int_as_i32(col, null_c)
+          when Columnar::UInt16Array
+            encode_int_as_i32(col, null_c)
+          when Columnar::UInt32Array
+            encode_u32(col, null_c)
+          when Columnar::UInt64Array
+            encode_u64(col, null_c)
+          when Columnar::Float32Array
+            encode_float(col, Float32, UInt32, null_c)
+          when Columnar::Float64Array
+            encode_float(col, Float64, UInt64, null_c)
+          when Columnar::Utf8ViewArray
+            encode_byte_array(col, null_c)
+          else
+            # Boolean and List fall back to PLAIN per Parquet spec
+            nil
+          end
+        end
+
+        def bit_width_for_count(dict_count : Int32) : Int32
+          return 0 if dict_count <= 1
+          max_idx = (dict_count - 1).to_u32
+          32 - max_idx.leading_zeros_count
+        end
+
+        private def encode_int_as_i32(col : Columnar::PrimitiveArray(T), null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics} forall T
+          dict_map = Hash(Int32, UInt32).new
+          dict_io = IO::Memory.new
+          indices = Array(UInt32).new(col.length - null_count.to_i32)
+          min_v : Int32? = nil
+          max_v : Int32? = nil
+          ptr = col.values_ptr
+          col.length.times do |i|
+            next if col.null?(i)
+            v = ptr[i].to_i32
+            min_v = v if min_v.nil? || v < min_v
+            max_v = v if max_v.nil? || v > max_v
+            idx = dict_map[v]?
+            if idx.nil?
+              idx = dict_map.size.to_u32
+              dict_map[v] = idx
+              dict_io.write_bytes(v, IO::ByteFormat::LittleEndian)
+            end
+            indices << idx
+          end
+          stats = ColumnStatistics.new(
+            min_v.nil? ? nil : encode_scalar(min_v),
+            max_v.nil? ? nil : encode_scalar(max_v),
+            null_count,
+          )
+          {dict_io.to_slice, dict_map.size, indices, stats}
+        end
+
+        private def encode_prim(col : Columnar::PrimitiveArray(T), type : T.class, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics} forall T
+          dict_map = Hash(T, UInt32).new
+          dict_io = IO::Memory.new
+          indices = Array(UInt32).new(col.length - null_count.to_i32)
+          min_v : T? = nil
+          max_v : T? = nil
+          ptr = col.values_ptr
+          col.length.times do |i|
+            next if col.null?(i)
+            v = ptr[i]
+            min_v = v if min_v.nil? || v < min_v
+            max_v = v if max_v.nil? || v > max_v
+            idx = dict_map[v]?
+            if idx.nil?
+              idx = dict_map.size.to_u32
+              dict_map[v] = idx
+              dict_io.write_bytes(v, IO::ByteFormat::LittleEndian)
+            end
+            indices << idx
+          end
+          stats = ColumnStatistics.new(
+            min_v.nil? ? nil : encode_scalar(min_v),
+            max_v.nil? ? nil : encode_scalar(max_v),
+            null_count,
+          )
+          {dict_io.to_slice, dict_map.size, indices, stats}
+        end
+
+        private def encode_u32(col : Columnar::UInt32Array, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics}
+          encode_prim(col, UInt32, null_count)
+        end
+
+        private def encode_u64(col : Columnar::UInt64Array, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics}
+          encode_prim(col, UInt64, null_count)
+        end
+
+        private def encode_float(col : Columnar::PrimitiveArray(T), type : T.class, bits_type : B.class, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics} forall T, B
+          dict_map = Hash(B, UInt32).new
+          dict_io = IO::Memory.new
+          indices = Array(UInt32).new(col.length - null_count.to_i32)
+          min_v : T? = nil
+          max_v : T? = nil
+          ptr = col.values_ptr
+          col.length.times do |i|
+            next if col.null?(i)
+            v = ptr[i]
+            unless v.nan?
+              min_v = v if min_v.nil? || v < min_v
+              max_v = v if max_v.nil? || v > max_v
+            end
+            key = v.unsafe_as(B)
+            idx = dict_map[key]?
+            if idx.nil?
+              idx = dict_map.size.to_u32
+              dict_map[key] = idx
+              dict_io.write_bytes(v, IO::ByteFormat::LittleEndian)
+            end
+            indices << idx
+          end
+          stats = ColumnStatistics.new(
+            min_v.nil? ? nil : encode_scalar(min_v),
+            max_v.nil? ? nil : encode_scalar(max_v),
+            null_count,
+          )
+          {dict_io.to_slice, dict_map.size, indices, stats}
+        end
+
+        private def encode_byte_array(col : Columnar::Utf8ViewArray, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics}
+          dict_map = Hash(Bytes, UInt32).new
+          dict_io = IO::Memory.new
+          indices = Array(UInt32).new(col.length - null_count.to_i32)
+          min_s : Bytes? = nil
+          max_s : Bytes? = nil
+          col.length.times do |i|
+            next if col.null?(i)
+            bytes = col.raw_bytes(i)
+            if min_s.nil? || compare_bytes(bytes, min_s.not_nil!) < 0
+              min_s = copy_bytes(bytes)
+            end
+            if max_s.nil? || compare_bytes(bytes, max_s.not_nil!) > 0
+              max_s = copy_bytes(bytes)
+            end
+            idx = dict_map[bytes]?
+            if idx.nil?
+              idx = dict_map.size.to_u32
+              dict_map[copy_bytes(bytes)] = idx
+              dict_io.write_bytes(bytes.size.to_i32, IO::ByteFormat::LittleEndian)
+              dict_io.write(bytes) if bytes.size > 0
+            end
+            indices << idx
+          end
+          stats = ColumnStatistics.new(min_s, max_s, null_count)
+          {dict_io.to_slice, dict_map.size, indices, stats}
+        end
+
+        private def encode_scalar(v : T) : Bytes forall T
+          io = IO::Memory.new(sizeof(T))
+          io.write_bytes(v, IO::ByteFormat::LittleEndian)
+          io.to_slice
+        end
+
+        private def copy_bytes(src : Bytes) : Bytes
+          copy = Bytes.new(src.size)
+          src.copy_to(copy)
+          copy
+        end
+
+        private def compare_bytes(a : Bytes, b : Bytes) : Int32
+          min_len = Math.min(a.size, b.size)
+          if min_len > 0
+            c = Columnar::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), min_len.to_u64)
+            return c if c != 0
+          end
+          a.size <=> b.size
+        end
+      end
+
       struct WriterOptions
         getter compression : Compression
         getter row_group_size : Int32
+        getter? use_dictionary : Bool
+        getter data_page_version : Int32
 
         def initialize(
           @compression : Compression = Compression::Gzip,
           @row_group_size : Int32 = 65_536,
+          @use_dictionary : Bool = false,
+          @data_page_version : Int32 = 1,
         )
         end
       end
@@ -813,7 +1025,8 @@ module Querious
           schema_elems = [SchemaElement.new("schema", num_children: schema.size)]
           schema.fields.each { |f| schema_elems << SchemaElement.from_querious_field(f) }
 
-          meta = FileMetaData.new(schema_elems, total_rows, row_groups)
+          meta_version = options.data_page_version == 2 ? 2 : 1
+          meta = FileMetaData.new(schema_elems, total_rows, row_groups, version: meta_version)
           footer_io = IO::Memory.new
           meta.write_thrift(ThriftCompact::Writer.new(footer_io))
           footer_bytes = footer_io.to_slice
@@ -840,39 +1053,111 @@ module Querious
             schema.fields.each_with_index do |field, idx|
               col = dense[idx]
               se = SchemaElement.from_querious_field(field)
-              page_offset = io.pos.to_i64
 
-              raw_page = IO::Memory.new
-              if field.nullable?
-                RleDefLevels.encode(col, raw_page)
+              dict_page_offset : Int64? = nil
+              dict_uncomp_total = 0_i64
+              dict_comp_total = 0_i64
+              page_encoding = Encoding::Plain
+              encodings = [Encoding::Plain, Encoding::Rle]
+              values_io = IO::Memory.new
+              stats : ColumnStatistics
+
+              dict_res = options.use_dictionary? ? DictionaryEncoder.encode_column(col) : nil
+              if dict_res
+                dict_uncomp, dict_count, indices, d_stats = dict_res
+                stats = d_stats
+                dict_page_offset = io.pos.to_i64
+                dict_comp = compress(dict_uncomp, options.compression)
+                d_header = PageHeader.new(
+                  uncompressed_page_size: dict_uncomp.size,
+                  compressed_page_size: dict_comp.size,
+                  num_values: dict_count,
+                  page_type: PageType::DictionaryPage,
+                  encoding: Encoding::Plain,
+                )
+                d_header_io = IO::Memory.new
+                d_header.write_thrift(ThriftCompact::Writer.new(d_header_io))
+                d_header_bytes = d_header_io.to_slice
+                io.write(d_header_bytes)
+                io.write(dict_comp)
+
+                dict_uncomp_total = (d_header_bytes.size + dict_uncomp.size).to_i64
+                dict_comp_total = (d_header_bytes.size + dict_comp.size).to_i64
+
+                bw = DictionaryEncoder.bit_width_for_count(dict_count)
+                RleDefLevels.encode_rle_hybrid_indices(indices, bw, values_io)
+                page_encoding = Encoding::RleDictionary
+                encodings = [Encoding::Plain, Encoding::RleDictionary, Encoding::Rle]
+              else
+                stats = PlainCodec.encode_column(col, values_io)
               end
-              stats = PlainCodec.encode_column(col, raw_page)
-              uncompressed_bytes = raw_page.to_slice
 
-              compressed_bytes = compress(uncompressed_bytes, options.compression)
+              page_offset = io.pos.to_i64
+              values_uncomp = values_io.to_slice
 
-              header = PageHeader.new(
-                uncompressed_page_size: uncompressed_bytes.size,
-                compressed_page_size: compressed_bytes.size,
-                num_values: col.length,
-                encoding: Encoding::Plain,
-                def_level_encoding: Encoding::Rle,
-                rep_level_encoding: Encoding::Rle,
-              )
-              header_io = IO::Memory.new
-              header.write_thrift(ThriftCompact::Writer.new(header_io))
-              header_bytes = header_io.to_slice
+              if options.data_page_version == 2
+                def_raw = field.nullable? ? RleDefLevels.encode_raw(col) : Bytes.empty
+                val_comp = compress(values_uncomp, options.compression)
+                is_comp = !options.compression.uncompressed?
+                uncomp_size = def_raw.size + values_uncomp.size
+                comp_size = def_raw.size + val_comp.size
 
-              io.write(header_bytes)
-              io.write(compressed_bytes)
+                header = PageHeader.new(
+                  uncompressed_page_size: uncomp_size,
+                  compressed_page_size: comp_size,
+                  num_values: col.length,
+                  page_type: PageType::DataPageV2,
+                  encoding: page_encoding,
+                  num_nulls: col.null_count,
+                  num_rows: col.length,
+                  definition_levels_byte_length: def_raw.size,
+                  repetition_levels_byte_length: 0,
+                  is_compressed: is_comp,
+                )
+                header_io = IO::Memory.new
+                header.write_thrift(ThriftCompact::Writer.new(header_io))
+                header_bytes = header_io.to_slice
 
-              chunk_uncomp = (header_bytes.size + uncompressed_bytes.size).to_i64
-              chunk_comp = (header_bytes.size + compressed_bytes.size).to_i64
+                io.write(header_bytes)
+                io.write(def_raw) if def_raw.size > 0
+                io.write(val_comp) if val_comp.size > 0
+
+                chunk_uncomp = dict_uncomp_total + (header_bytes.size + uncomp_size).to_i64
+                chunk_comp = dict_comp_total + (header_bytes.size + comp_size).to_i64
+              else
+                raw_page = IO::Memory.new
+                if field.nullable?
+                  RleDefLevels.encode(col, raw_page)
+                end
+                raw_page.write(values_uncomp) if values_uncomp.size > 0
+                uncompressed_bytes = raw_page.to_slice
+                compressed_bytes = compress(uncompressed_bytes, options.compression)
+
+                header = PageHeader.new(
+                  uncompressed_page_size: uncompressed_bytes.size,
+                  compressed_page_size: compressed_bytes.size,
+                  num_values: col.length,
+                  page_type: PageType::DataPage,
+                  encoding: page_encoding,
+                  def_level_encoding: Encoding::Rle,
+                  rep_level_encoding: Encoding::Rle,
+                )
+                header_io = IO::Memory.new
+                header.write_thrift(ThriftCompact::Writer.new(header_io))
+                header_bytes = header_io.to_slice
+
+                io.write(header_bytes)
+                io.write(compressed_bytes)
+
+                chunk_uncomp = dict_uncomp_total + (header_bytes.size + uncompressed_bytes.size).to_i64
+                chunk_comp = dict_comp_total + (header_bytes.size + compressed_bytes.size).to_i64
+              end
+
               total_uncompressed += chunk_uncomp
 
               col_metas << ColumnChunkMeta.new(
                 physical_type: se.physical_type.not_nil!,
-                encodings: [Encoding::Plain, Encoding::Rle],
+                encodings: encodings,
                 path_in_schema: [field.name],
                 codec: options.compression,
                 num_values: col.length.to_i64,
@@ -880,6 +1165,7 @@ module Querious
                 total_compressed_size: chunk_comp,
                 data_page_offset: page_offset,
                 statistics: stats,
+                dictionary_page_offset: dict_page_offset,
               )
             end
 
@@ -1148,7 +1434,21 @@ module Querious
                 end
               end
               validity.try(&.release)
-              builder.finish
+              utf8 = builder.finish
+              if dt.kind.binary_view? || dict.is_a?(SchemaEvolution::BinaryViewNullArray)
+                begin
+                  SchemaEvolution::BinaryViewNullArray.new(
+                    utf8.views.retain,
+                    utf8.data_buffers.map(&.retain),
+                    utf8.length,
+                    utf8.validity.try(&.retain),
+                  )
+                ensure
+                  utf8.release
+                end
+              else
+                utf8
+              end
             rescue ex
               builder.release
               raise ex

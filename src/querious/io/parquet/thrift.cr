@@ -155,6 +155,10 @@ module Querious
             end
           end
 
+          def read_byte_val : Int8
+            read_byte.to_i8!
+          end
+
           def read_i16 : Int16
             read_zigzag_i32.to_i16
           end

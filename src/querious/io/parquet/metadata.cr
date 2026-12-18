@@ -24,14 +24,14 @@ module Querious
         Date            =  6
         TimestampMillis =  9
         TimestampMicros = 10
+        UInt8           = 11
+        UInt16          = 12
+        UInt32          = 13
+        UInt64          = 14
         Int8            = 15
         Int16           = 16
         Int32           = 17
         Int64           = 18
-        UInt8           = 19
-        UInt16          = 20
-        UInt32          = 21
-        UInt64          = 22
       end
 
       # Parquet field repetition (parquet.thrift `enum FieldRepetitionType`)
@@ -118,6 +118,11 @@ module Querious
         property converted_type : ConvertedType?
         property is_timestamp_nanos : Bool
         property is_timestamp_utc : Bool
+        property logical_string : Bool
+        property logical_date : Bool
+        property logical_ts_unit : Columnar::TimeUnit?
+        property logical_int_width : Int8?
+        property logical_int_signed : Bool?
 
         def initialize(
           @name : String,
@@ -127,6 +132,11 @@ module Querious
           @converted_type : ConvertedType? = nil,
           @is_timestamp_nanos : Bool = false,
           @is_timestamp_utc : Bool = true,
+          @logical_string : Bool = false,
+          @logical_date : Bool = false,
+          @logical_ts_unit : Columnar::TimeUnit? = nil,
+          @logical_int_width : Int8? = nil,
+          @logical_int_signed : Bool? = nil,
         )
         end
 
@@ -160,6 +170,11 @@ module Querious
           ct : ConvertedType? = nil
           ts_nanos = false
           ts_utc = true
+          logical_string = false
+          logical_date = false
+          logical_ts_unit : Columnar::TimeUnit? = nil
+          logical_int_width : Int8? = nil
+          logical_int_signed : Bool? = nil
 
           r.read_struct do |fid, wt|
             case fid
@@ -173,17 +188,38 @@ module Querious
             when 10
               # LogicalType union
               r.read_struct do |lt_fid, lt_wt|
-                if lt_fid == 8 # TimestampType
+                case lt_fid
+                when 1 # StringType
+                  logical_string = true
+                  r.skip(lt_wt)
+                when 6 # DateType
+                  logical_date = true
+                  r.skip(lt_wt)
+                when 8 # TimestampType
                   r.read_struct do |ts_fid, ts_wt|
                     if ts_fid == 1
                       ts_utc = (ts_wt == ThriftCompact::BOOLEAN_TRUE)
                     elsif ts_fid == 2 # TimeUnit union
                       r.read_struct do |tu_fid, tu_wt|
-                        ts_nanos = true if tu_fid == 3
+                        case tu_fid
+                        when 1 then logical_ts_unit = Columnar::TimeUnit::Millisecond
+                        when 2 then logical_ts_unit = Columnar::TimeUnit::Microsecond
+                        when 3
+                          ts_nanos = true
+                          logical_ts_unit = Columnar::TimeUnit::Nanosecond
+                        end
                         r.skip(tu_wt)
                       end
                     else
                       r.skip(ts_wt)
+                    end
+                  end
+                when 10 # IntType { 1: byte bitWidth, 2: bool isSigned }
+                  r.read_struct do |int_fid, int_wt|
+                    case int_fid
+                    when 1 then logical_int_width = r.read_byte_val
+                    when 2 then logical_int_signed = (int_wt == ThriftCompact::BOOLEAN_TRUE)
+                    else        r.skip(int_wt)
                     end
                   end
                 else
@@ -195,13 +231,34 @@ module Querious
             end
           end
 
-          new(name, pt, rep, nc, ct, ts_nanos, ts_utc)
+          new(
+            name, pt, rep, nc, ct, ts_nanos, ts_utc,
+            logical_string, logical_date, logical_ts_unit, logical_int_width, logical_int_signed
+          )
         end
 
         def to_querious_field : Columnar::Field
           nullable = @repetition != Repetition::Required
           dt = if @is_timestamp_nanos
                  Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond, @is_timestamp_utc ? "UTC" : nil)
+               elsif ts_unit = @logical_ts_unit
+                 Columnar::DataType.timestamp(ts_unit, @is_timestamp_utc ? "UTC" : nil)
+               elsif @logical_string
+                 Columnar::DataType.utf8_view
+               elsif @logical_date
+                 Columnar::DataType.date32
+               elsif (bw = @logical_int_width) && !(signed = @logical_int_signed).nil?
+                 case {bw, signed}
+                 when {8_i8, true}   then Columnar::DataType.int8
+                 when {16_i8, true}  then Columnar::DataType.int16
+                 when {32_i8, true}  then Columnar::DataType.int32
+                 when {64_i8, true}  then Columnar::DataType.int64
+                 when {8_i8, false}  then Columnar::DataType.uint8
+                 when {16_i8, false} then Columnar::DataType.uint16
+                 when {32_i8, false} then Columnar::DataType.uint32
+                 when {64_i8, false} then Columnar::DataType.uint64
+                 else                     physical_to_dt
+                 end
                elsif ct = @converted_type
                  case ct
                  when .utf8?             then Columnar::DataType.utf8_view
@@ -232,7 +289,7 @@ module Querious
           when .int64?      then Columnar::DataType.int64
           when .float?      then Columnar::DataType.float32
           when .double?     then Columnar::DataType.float64
-          when .byte_array? then Columnar::DataType.utf8_view
+          when .byte_array? then Columnar::DataType.binary_view
           else
             raise UnsupportedError.new("Unsupported Parquet physical type: #{@physical_type}")
           end
@@ -241,19 +298,20 @@ module Querious
         def self.from_querious_field(field : Columnar::Field) : SchemaElement
           rep = field.nullable? ? Repetition::Optional : Repetition::Required
           case field.data_type.kind
-          when .boolean?   then new(field.name, PhysicalType::Boolean, rep)
-          when .int8?      then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::Int8)
-          when .int16?     then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::Int16)
-          when .int32?     then new(field.name, PhysicalType::Int32, rep)
-          when .int64?     then new(field.name, PhysicalType::Int64, rep)
-          when .uint8?     then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::UInt8)
-          when .uint16?    then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::UInt16)
-          when .uint32?    then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::UInt32)
-          when .uint64?    then new(field.name, PhysicalType::Int64, rep, converted_type: ConvertedType::UInt64)
-          when .float32?   then new(field.name, PhysicalType::Float, rep)
-          when .float64?   then new(field.name, PhysicalType::Double, rep)
-          when .utf8_view? then new(field.name, PhysicalType::ByteArray, rep, converted_type: ConvertedType::Utf8)
-          when .date32?    then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::Date)
+          when .boolean?     then new(field.name, PhysicalType::Boolean, rep)
+          when .int8?        then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::Int8)
+          when .int16?       then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::Int16)
+          when .int32?       then new(field.name, PhysicalType::Int32, rep)
+          when .int64?       then new(field.name, PhysicalType::Int64, rep)
+          when .uint8?       then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::UInt8)
+          when .uint16?      then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::UInt16)
+          when .uint32?      then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::UInt32)
+          when .uint64?      then new(field.name, PhysicalType::Int64, rep, converted_type: ConvertedType::UInt64)
+          when .float32?     then new(field.name, PhysicalType::Float, rep)
+          when .float64?     then new(field.name, PhysicalType::Double, rep)
+          when .utf8_view?   then new(field.name, PhysicalType::ByteArray, rep, converted_type: ConvertedType::Utf8)
+          when .binary_view? then new(field.name, PhysicalType::ByteArray, rep)
+          when .date32?      then new(field.name, PhysicalType::Int32, rep, converted_type: ConvertedType::Date)
           when .timestamp?
             is_utc = !field.data_type.timezone.nil?
             case (field.data_type.time_unit || Columnar::TimeUnit::Nanosecond)
@@ -431,6 +489,18 @@ module Querious
           w.write_list_field_begin(4_i16, ThriftCompact::STRUCT, @row_groups.size)
           @row_groups.each(&.write_thrift(w))
           w.write_string_field(6_i16, @created_by)
+          leaf_count = Math.max(@schema_elements.size - 1, 0)
+          if leaf_count > 0
+            # FileMetaData.column_orders (field 7): list<ColumnOrder> with TYPE_ORDER (field 1)
+            # Required by Parquet spec so compliant readers honor Statistics.min_value/max_value.
+            w.write_list_field_begin(7_i16, ThriftCompact::STRUCT, leaf_count)
+            leaf_count.times do
+              w.write_struct_begin
+              w.write_struct_field_begin(1_i16)
+              w.write_struct_end
+              w.write_struct_end
+            end
+          end
           w.write_struct_end
         end
 

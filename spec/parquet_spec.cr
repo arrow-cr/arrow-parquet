@@ -580,6 +580,158 @@ describe "Querious Native Apache Parquet Reader & Writer" do
       end
     end
   end
+
+  it "uses official parquet.thrift ConvertedType enum values for unsigned and signed integers" do
+    Querious::IOFormat::Parquet::ConvertedType::Utf8.value.should eq(0)
+    Querious::IOFormat::Parquet::ConvertedType::Date.value.should eq(6)
+    Querious::IOFormat::Parquet::ConvertedType::TimestampMillis.value.should eq(9)
+    Querious::IOFormat::Parquet::ConvertedType::TimestampMicros.value.should eq(10)
+    Querious::IOFormat::Parquet::ConvertedType::UInt8.value.should eq(11)
+    Querious::IOFormat::Parquet::ConvertedType::UInt16.value.should eq(12)
+    Querious::IOFormat::Parquet::ConvertedType::UInt32.value.should eq(13)
+    Querious::IOFormat::Parquet::ConvertedType::UInt64.value.should eq(14)
+    Querious::IOFormat::Parquet::ConvertedType::Int8.value.should eq(15)
+    Querious::IOFormat::Parquet::ConvertedType::Int16.value.should eq(16)
+    Querious::IOFormat::Parquet::ConvertedType::Int32.value.should eq(17)
+    Querious::IOFormat::Parquet::ConvertedType::Int64.value.should eq(18)
+  end
+
+  it "roundtrips BinaryView, Dictionary encoding (including single-entry bit_width=0), DataPageV2, and emits column_orders" do
+    with_checked_pool do |pool|
+      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("u64", Querious::Columnar::DataType.uint64, nullable: true),
+        Querious::Columnar::Field.new("str", Querious::Columnar::DataType.utf8_view, nullable: true),
+        Querious::Columnar::Field.new("bin", Querious::Columnar::DataType.binary_view, nullable: true),
+        Querious::Columnar::Field.new("only_one", Querious::Columnar::DataType.utf8_view, nullable: true),
+      ])
+
+      bv_builder = Querious::Columnar::Utf8ViewArrayBuilder.new(4, pool: pool)
+      bv_builder.append_bytes(Bytes[0x00_u8, 0xFF_u8, 0xFE_u8])
+      bv_builder.append_null
+      bv_builder.append_bytes(Bytes[0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8])
+      bv_builder.append_bytes(Bytes[0x00_u8, 0xFF_u8, 0xFE_u8])
+      bv_utf8 = bv_builder.finish
+      bin_col = Querious::SchemaEvolution::BinaryViewNullArray.new(
+        bv_utf8.views.retain,
+        bv_utf8.data_buffers.map(&.retain),
+        bv_utf8.length,
+        bv_utf8.validity.try(&.retain),
+      )
+      bv_utf8.release
+
+      batch = Querious::Columnar::RecordBatch.new(schema, [
+        Querious::Columnar::UInt64Array.from_nullable([0_u64, 18_000_000_000_000_000_000_u64, nil, 42_u64], pool: pool).as(Querious::Columnar::ColumnArray),
+        Querious::Columnar::Utf8ViewArray.from_nullable(["alpha", nil, "alpha", "beta"], pool: pool).as(Querious::Columnar::ColumnArray),
+        bin_col.as(Querious::Columnar::ColumnArray),
+        Querious::Columnar::Utf8ViewArray.from_nullable(["singleton", nil, "singleton", nil], pool: pool).as(Querious::Columnar::ColumnArray),
+      ])
+
+      src = session.register_batches("src_dict_v2", schema, [batch])
+      begin
+        # Verify RLE hybrid indices for bit_width == 0 still emit the RLE run header varint
+        rle_io = IO::Memory.new
+        Querious::IOFormat::Parquet::RleDefLevels.encode_rle_hybrid_indices([0_u32, 0_u32], 0, rle_io)
+        rle_io.to_slice.should eq(Bytes[0_u8, 4_u8]) # bit_width=0, run_len=2 << 1 = 4, 0 value bytes
+
+        [
+          {Querious::IOFormat::Parquet::Compression::Uncompressed, true, 1},
+          {Querious::IOFormat::Parquet::Compression::Snappy, true, 2},
+          {Querious::IOFormat::Parquet::Compression::Zstd, false, 2},
+          {Querious::IOFormat::Parquet::Compression::Zstd, true, 2},
+        ].each_with_index do |(codec, use_dict, page_ver), idx|
+          uri = "mem://dict_v2_#{idx}.parquet"
+          opts = Querious::IOFormat::Parquet::WriterOptions.new(
+            compression: codec,
+            row_group_size: 4,
+            use_dictionary: use_dict,
+            data_page_version: page_ver,
+          )
+          session.write_parquet(session.sql("SELECT * FROM src_dict_v2"), uri, opts).should eq(4_i64)
+
+          # Verify FileMetaData.column_orders (field 7) is present in the Thrift footer
+          store, path = session.object_stores.resolve(uri)
+          raw = store.get(path)
+          footer_len = IO::ByteFormat::LittleEndian.decode(Int32, raw[raw.size - 8, 4])
+          footer_bytes = raw[raw.size - 8 - footer_len, footer_len]
+          has_column_orders = false
+          tr = Querious::IOFormat::Parquet::ThriftCompact::Reader.new(IO::Memory.new(footer_bytes, writable: false))
+          tr.read_struct do |fid, wt|
+            if fid == 7
+              _, sz = tr.read_list_header
+              sz.should eq(4)
+              sz.times { tr.skip(Querious::IOFormat::Parquet::ThriftCompact::STRUCT) }
+              has_column_orders = true
+            else
+              tr.skip(wt)
+            end
+          end
+          has_column_orders.should be_true
+
+          pq_tbl = session.register_parquet("pq_dict_v2_#{idx}", uri)
+          pq_tbl.schema[0].data_type.should eq(Querious::Columnar::DataType.uint64)
+          pq_tbl.schema[1].data_type.should eq(Querious::Columnar::DataType.utf8_view)
+          pq_tbl.schema[2].data_type.should eq(Querious::Columnar::DataType.binary_view)
+          pq_tbl.schema[3].data_type.should eq(Querious::Columnar::DataType.utf8_view)
+
+          if use_dict
+            pq_tbl.metadata.row_groups[0].columns[0].dictionary_page_offset.should_not be_nil
+            pq_tbl.metadata.row_groups[0].columns[2].dictionary_page_offset.should_not be_nil
+          end
+
+          out = session.collect(session.sql("SELECT * FROM pq_dict_v2_#{idx}"))
+          begin
+            out.size.should eq(1)
+            b = out[0]
+            b["u64"].as(Querious::Columnar::UInt64Array).to_a.should eq([0_u64, 18_000_000_000_000_000_000_u64, nil, 42_u64])
+            b["str"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["alpha", nil, "alpha", "beta"])
+            dec_bin = b["bin"].as(Querious::SchemaEvolution::BinaryViewNullArray)
+            dec_bin.raw_bytes(0).should eq(Bytes[0x00_u8, 0xFF_u8, 0xFE_u8])
+            dec_bin.null?(1).should be_true
+            dec_bin.raw_bytes(2).should eq(Bytes[0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8])
+            dec_bin.raw_bytes(3).should eq(Bytes[0x00_u8, 0xFF_u8, 0xFE_u8])
+            b["only_one"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["singleton", nil, "singleton", nil])
+          ensure
+            out.each(&.release)
+          end
+        end
+      ensure
+        src.release
+      end
+    end
+  end
+
+  it "decodes Parquet v2 LogicalType annotations (STRING, DATE, TIMESTAMP, INTEGER) without legacy ConvertedType" do
+    # Build a SchemaElement with PhysicalType::ByteArray and LogicalType::STRING (field 10 -> field 1)
+    str_io = IO::Memory.new
+    w = Querious::IOFormat::Parquet::ThriftCompact::Writer.new(str_io)
+    w.write_struct_begin
+    w.write_i32_field(1_i16, Querious::IOFormat::Parquet::PhysicalType::ByteArray.value)
+    w.write_i32_field(3_i16, Querious::IOFormat::Parquet::Repetition::Optional.value)
+    w.write_string_field(4_i16, "v2_str")
+    w.write_struct_field_begin(10_i16) # LogicalType
+    w.write_struct_field_begin(1_i16)  # StringType {}
+    w.write_struct_end
+    w.write_struct_end
+    w.write_struct_end
+    se_str = Querious::IOFormat::Parquet::SchemaElement.read_thrift(
+      Querious::IOFormat::Parquet::ThriftCompact::Reader.new(IO::Memory.new(str_io.to_slice, writable: false))
+    )
+    se_str.to_querious_field.data_type.should eq(Querious::Columnar::DataType.utf8_view)
+
+    # Unannotated PhysicalType::ByteArray MUST decode to BinaryView
+    bin_io = IO::Memory.new
+    bw = Querious::IOFormat::Parquet::ThriftCompact::Writer.new(bin_io)
+    bw.write_struct_begin
+    bw.write_i32_field(1_i16, Querious::IOFormat::Parquet::PhysicalType::ByteArray.value)
+    bw.write_i32_field(3_i16, Querious::IOFormat::Parquet::Repetition::Optional.value)
+    bw.write_string_field(4_i16, "raw_bin")
+    bw.write_struct_end
+    se_bin = Querious::IOFormat::Parquet::SchemaElement.read_thrift(
+      Querious::IOFormat::Parquet::ThriftCompact::Reader.new(IO::Memory.new(bin_io.to_slice, writable: false))
+    )
+    se_bin.to_querious_field.data_type.should eq(Querious::Columnar::DataType.binary_view)
+  end
 end
 
 private class RangeOnlyParquetStore
