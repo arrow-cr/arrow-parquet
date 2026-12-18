@@ -31,6 +31,16 @@ module Querious
             return
           end
 
+          if io.is_a?(IO::Memory)
+            len_pos = io.pos
+            io.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
+            payload_start = io.pos
+            encode_runs_to_io(col, io)
+            payload_len = (io.pos - payload_start).to_i32
+            Intrinsics.memcpy((io.buffer + len_pos).as(Void*), pointerof(payload_len).as(Void*), 4_u64, false)
+            return
+          end
+
           bytes = encode_raw(col)
           io.write_bytes(bytes.size.to_i32, IO::ByteFormat::LittleEndian)
           io.write(bytes) if bytes.size > 0
@@ -49,6 +59,15 @@ module Querious
           end
 
           payload = IO::Memory.new(Math.max(32, len // 4))
+          encode_runs_to_io(col, payload)
+          payload.to_slice
+        end
+
+        private def encode_runs_to_io(col : Columnar::ColumnArray, payload : IO) : Nil
+          len = col.length
+          run_buf = uninitialized StaticArray(UInt8, 512)
+          rb_ptr = run_buf.to_unsafe
+          rb_pos = 0
           if (v = col.validity) && v.bit_offset == 0
             words = v.buffer.as_ptr(UInt64)
             i = 0
@@ -66,7 +85,13 @@ module Querious
                 end
                 i += avail
               end
-              write_rle_run(payload, i - run_start, cur_bit ? 1_u8 : 0_u8)
+              if rb_pos + 12 > 512
+                payload.write(Bytes.new(rb_ptr, rb_pos))
+                rb_pos = 0
+              end
+              rb_pos += write_uvarint_buf(rb_ptr + rb_pos, (i - run_start).to_u64 << 1)
+              rb_ptr[rb_pos] = cur_bit ? 1_u8 : 0_u8
+              rb_pos += 1
             end
           else
             cur_val = col.valid?(0) ? 1_u8 : 0_u8
@@ -76,14 +101,26 @@ module Querious
               if v_bit == cur_val
                 run_len += 1
               else
-                write_rle_run(payload, run_len, cur_val)
+                if rb_pos + 12 > 512
+                  payload.write(Bytes.new(rb_ptr, rb_pos))
+                  rb_pos = 0
+                end
+                rb_pos += write_uvarint_buf(rb_ptr + rb_pos, run_len.to_u64 << 1)
+                rb_ptr[rb_pos] = cur_val
+                rb_pos += 1
                 cur_val = v_bit
                 run_len = 1
               end
             end
-            write_rle_run(payload, run_len, cur_val)
+            if rb_pos + 12 > 512
+              payload.write(Bytes.new(rb_ptr, rb_pos))
+              rb_pos = 0
+            end
+            rb_pos += write_uvarint_buf(rb_ptr + rb_pos, run_len.to_u64 << 1)
+            rb_ptr[rb_pos] = cur_val
+            rb_pos += 1
           end
-          payload.to_slice
+          payload.write(Bytes.new(rb_ptr, rb_pos)) if rb_pos > 0
         end
 
         # Decodes 4-byte LE length-prefixed RLE / Bit-Packed definition levels into a `ValidityBitmap?`.
@@ -438,9 +475,16 @@ module Querious
               max_b = false
               validity = col.validity
               vals = col.values
+              v_zero = !validity.nil? && validity.bit_offset == 0
+              v_bytes = validity ? validity.buffer.data_ptr : Pointer(UInt8).null
+              val_zero = vals.bit_offset == 0
+              val_bytes = vals.buffer.data_ptr
               len.times do |i|
-                next if validity && validity.null?(i)
-                v = vals.valid?(i)
+                if validity
+                  is_valid = v_zero ? (((v_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : validity.valid?(i)
+                  next unless is_valid
+                end
+                v = val_zero ? (((val_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : vals.valid?(i)
                 has_val = true
                 min_b = false unless v
                 max_b = true if v
@@ -469,8 +513,11 @@ module Querious
               )
             end
           when Columnar::Utf8ViewArray
-            min_s : Bytes? = nil
-            max_s : Bytes? = nil
+            has_val = false
+            min_ptr = Pointer(UInt8).null
+            min_len = 0
+            max_ptr = Pointer(UInt8).null
+            max_len = 0
             vptr = col.views_ptr
             buf_ptrs = col.data_buffers.map(&.data_ptr)
             bptrs = buf_ptrs.to_unsafe
@@ -479,48 +526,96 @@ module Querious
             str_buf = uninitialized StaticArray(UInt8, 4096)
             out_ptr = str_buf.to_unsafe
             out_pos = 0
-            len.times do |i|
-              next if has_nulls && validity.not_nil!.null?(i)
-              vp = vptr + i
-              slen = vp.value.length
-              src = if slen <= Columnar::StringView::INLINE_MAX_LEN
-                      vp.as(Pointer(UInt8)) + 4
-                    else
-                      bptrs[vp.value.buffer_index] + vp.value.buffer_offset
-                    end
-              bytes = Bytes.new(src, slen)
-              needed = 4 + slen
-              if needed <= 4096
-                if out_pos + needed > 4096
-                  io.write(Bytes.new(out_ptr, out_pos))
-                  out_pos = 0
+            if !has_nulls
+              len.times do |i|
+                vp = vptr + i
+                slen = vp.value.length
+                src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                        vp.as(Pointer(UInt8)) + 4
+                      else
+                        bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                      end
+                needed = 4 + slen
+                if needed <= 4096
+                  if out_pos + needed > 4096
+                    io.write(Bytes.new(out_ptr, out_pos))
+                    out_pos = 0
+                  end
+                  slen_i32 = slen.to_i32
+                  Intrinsics.memcpy((out_ptr + out_pos).as(Void*), pointerof(slen_i32).as(Void*), 4_u64, false)
+                  out_pos += 4
+                  if slen > 0
+                    Intrinsics.memcpy((out_ptr + out_pos).as(Void*), src.as(Void*), slen.to_u64, false)
+                    out_pos += slen
+                  end
+                else
+                  if out_pos > 0
+                    io.write(Bytes.new(out_ptr, out_pos))
+                    out_pos = 0
+                  end
+                  io.write_bytes(slen.to_i32, IO::ByteFormat::LittleEndian)
+                  io.write(Bytes.new(src, slen))
                 end
-                slen_i32 = slen.to_i32
-                Intrinsics.memcpy((out_ptr + out_pos).as(Void*), pointerof(slen_i32).as(Void*), 4_u64, false)
-                out_pos += 4
-                if slen > 0
-                  Intrinsics.memcpy((out_ptr + out_pos).as(Void*), src.as(Void*), slen.to_u64, false)
-                  out_pos += slen
+                if !has_val
+                  min_ptr = src; min_len = slen
+                  max_ptr = src; max_len = slen
+                  has_val = true
+                elsif compare_raw_bytes(src, slen, min_ptr, min_len) < 0
+                  min_ptr = src; min_len = slen
+                elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
+                  max_ptr = src; max_len = slen
                 end
-              else
-                if out_pos > 0
-                  io.write(Bytes.new(out_ptr, out_pos))
-                  out_pos = 0
-                end
-                io.write_bytes(slen.to_i32, IO::ByteFormat::LittleEndian)
-                io.write(bytes)
               end
-              if min_s.nil? || compare_bytes(bytes, min_s.not_nil!) < 0
-                min_s = bytes
-              end
-              if max_s.nil? || compare_bytes(bytes, max_s.not_nil!) > 0
-                max_s = bytes
+            else
+              val_bm = validity.not_nil!
+              v_zero = val_bm.bit_offset == 0
+              v_bytes = val_bm.buffer.data_ptr
+              len.times do |i|
+                is_valid = v_zero ? (((v_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : val_bm.valid?(i)
+                next unless is_valid
+                vp = vptr + i
+                slen = vp.value.length
+                src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                        vp.as(Pointer(UInt8)) + 4
+                      else
+                        bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                      end
+                needed = 4 + slen
+                if needed <= 4096
+                  if out_pos + needed > 4096
+                    io.write(Bytes.new(out_ptr, out_pos))
+                    out_pos = 0
+                  end
+                  slen_i32 = slen.to_i32
+                  Intrinsics.memcpy((out_ptr + out_pos).as(Void*), pointerof(slen_i32).as(Void*), 4_u64, false)
+                  out_pos += 4
+                  if slen > 0
+                    Intrinsics.memcpy((out_ptr + out_pos).as(Void*), src.as(Void*), slen.to_u64, false)
+                    out_pos += slen
+                  end
+                else
+                  if out_pos > 0
+                    io.write(Bytes.new(out_ptr, out_pos))
+                    out_pos = 0
+                  end
+                  io.write_bytes(slen.to_i32, IO::ByteFormat::LittleEndian)
+                  io.write(Bytes.new(src, slen))
+                end
+                if !has_val
+                  min_ptr = src; min_len = slen
+                  max_ptr = src; max_len = slen
+                  has_val = true
+                elsif compare_raw_bytes(src, slen, min_ptr, min_len) < 0
+                  min_ptr = src; min_len = slen
+                elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
+                  max_ptr = src; max_len = slen
+                end
               end
             end
             io.write(Bytes.new(out_ptr, out_pos)) if out_pos > 0
             ColumnStatistics.new(
-              min_s.try { |b| copy_bytes(b) },
-              max_s.try { |b| copy_bytes(b) },
+              has_val ? copy_bytes(Bytes.new(min_ptr, min_len)) : nil,
+              has_val ? copy_bytes(Bytes.new(max_ptr, max_len)) : nil,
               null_c
             )
           else
@@ -802,8 +897,11 @@ module Querious
             pos = 0
             cur_byte = 0_u8
             bit_pos = 8
+            v_zero = validity.bit_offset == 0
+            v_bytes = validity.buffer.data_ptr
             num_values.times do |i|
-              next if validity.null?(i)
+              is_valid = v_zero ? (((v_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : validity.valid?(i)
+              next unless is_valid
               if bit_pos == 8
                 cur_byte = pos < src_len ? src[pos] : 0_u8
                 pos += 1 if pos < src_len
@@ -1112,8 +1210,11 @@ module Querious
               i = 1
               while i < len
                 v = ptr[i]
-                min_v = v if v < min_v
-                max_v = v if v > max_v
+                if v < min_v
+                  min_v = v
+                elsif v > max_v
+                  max_v = v
+                end
                 i += 1
               end
             {% end %}
@@ -1130,31 +1231,123 @@ module Querious
           out_buf = uninitialized StaticArray(T, 512)
           out_count = 0
           validity = col.validity
-          v_zero_off = !validity.nil? && validity.bit_offset == 0
-          v_bytes = validity ? validity.buffer.data_ptr : Pointer(UInt8).null
-
-          len.times do |i|
-            if validity
-              is_valid = v_zero_off ? (((v_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : validity.valid?(i)
-              next unless is_valid
+          if validity && validity.bit_offset == 0
+            words = validity.buffer.as_ptr(UInt64)
+            full_words = len >> 6
+            full_words.times do |w_idx|
+              w = words[w_idx]
+              base = w_idx << 6
+              if w == 0xFFFF_FFFF_FFFF_FFFF_u64
+                if out_count > 0
+                  io.write(Bytes.new(out_buf.to_unsafe.as(Pointer(UInt8)), out_count * sizeof(T)))
+                  out_count = 0
+                end
+                io.write(Bytes.new((ptr + base).as(Pointer(UInt8)), 64 * sizeof(T)))
+                64.times do |k|
+                  v = ptr[base + k]
+                  {% if T == Float32 || T == Float64 %}
+                    next if v.nan?
+                  {% end %}
+                  if !has_val
+                    min_v = v
+                    max_v = v
+                    has_val = true
+                  elsif v < min_v
+                    min_v = v
+                  elsif v > max_v
+                    max_v = v
+                  end
+                end
+              else
+                while w != 0_u64
+                  tz = w.trailing_zeros_count
+                  v = ptr[base + tz]
+                  out_buf[out_count] = v
+                  out_count += 1
+                  if out_count == 512
+                    io.write(Bytes.new(out_buf.to_unsafe.as(Pointer(UInt8)), 512 * sizeof(T)))
+                    out_count = 0
+                  end
+                  {% if T == Float32 || T == Float64 %}
+                    unless v.nan?
+                      if !has_val
+                        min_v = v; max_v = v; has_val = true
+                      elsif v < min_v
+                        min_v = v
+                      elsif v > max_v
+                        max_v = v
+                      end
+                    end
+                  {% else %}
+                    if !has_val
+                      min_v = v; max_v = v; has_val = true
+                    elsif v < min_v
+                      min_v = v
+                    elsif v > max_v
+                      max_v = v
+                    end
+                  {% end %}
+                  w &= w - 1_u64
+                end
+              end
             end
-            v = ptr[i]
-            out_buf[out_count] = v
-            out_count += 1
-            if out_count == 512
-              io.write(Bytes.new(out_buf.to_unsafe.as(Pointer(UInt8)), 512 * sizeof(T)))
-              out_count = 0
+            rem_start = full_words << 6
+            if rem_start < len
+              rem_bits = len - rem_start
+              w = words[full_words] & ((1_u64 << rem_bits) - 1_u64)
+              while w != 0_u64
+                tz = w.trailing_zeros_count
+                v = ptr[rem_start + tz]
+                out_buf[out_count] = v
+                out_count += 1
+                if out_count == 512
+                  io.write(Bytes.new(out_buf.to_unsafe.as(Pointer(UInt8)), 512 * sizeof(T)))
+                  out_count = 0
+                end
+                {% if T == Float32 || T == Float64 %}
+                  unless v.nan?
+                    if !has_val
+                      min_v = v; max_v = v; has_val = true
+                    elsif v < min_v
+                      min_v = v
+                    elsif v > max_v
+                      max_v = v
+                    end
+                  end
+                {% else %}
+                  if !has_val
+                    min_v = v; max_v = v; has_val = true
+                  elsif v < min_v
+                    min_v = v
+                  elsif v > max_v
+                    max_v = v
+                  end
+                {% end %}
+                w &= w - 1_u64
+              end
             end
-            {% if T == Float32 || T == Float64 %}
-              next if v.nan?
-            {% end %}
-            if !has_val
-              min_v = v
-              max_v = v
-              has_val = true
-            else
-              min_v = v if v < min_v
-              max_v = v if v > max_v
+          else
+            len.times do |i|
+              next if validity && validity.null?(i)
+              v = ptr[i]
+              out_buf[out_count] = v
+              out_count += 1
+              if out_count == 512
+                io.write(Bytes.new(out_buf.to_unsafe.as(Pointer(UInt8)), 512 * sizeof(T)))
+                out_count = 0
+              end
+              {% if T == Float32 || T == Float64 %}
+                next if v.nan?
+              {% end %}
+              if !has_val
+                min_v = v
+                max_v = v
+                has_val = true
+              elsif v < min_v
+                min_v = v
+              elsif v > max_v
+                max_v = v
+              end
             end
           end
           if out_count > 0
@@ -1207,13 +1400,23 @@ module Querious
           copy
         end
 
-        private def compare_bytes(a : Bytes, b : Bytes) : Int32
-          min_len = Math.min(a.size, b.size)
+        @[AlwaysInline]
+        private def compare_raw_bytes(p1 : Pointer(UInt8), l1 : Int32, p2 : Pointer(UInt8), l2 : Int32) : Int32
+          min_len = l1 < l2 ? l1 : l2
           if min_len > 0
-            c = Columnar::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), min_len.to_u64)
-            return c if c != 0
+            b1 = p1[0]
+            b2 = p2[0]
+            return b1.to_i32 - b2.to_i32 if b1 != b2
+            if min_len > 1
+              c = Columnar::AlignedLibC.memcmp((p1 + 1).as(Void*), (p2 + 1).as(Void*), (min_len - 1).to_u64)
+              return c if c != 0
+            end
           end
-          a.size <=> b.size
+          l1 <=> l2
+        end
+
+        private def compare_bytes(a : Bytes, b : Bytes) : Int32
+          compare_raw_bytes(a.to_unsafe, a.size, b.to_unsafe, b.size)
         end
       end
 
@@ -1531,13 +1734,23 @@ module Querious
           copy
         end
 
-        private def compare_bytes(a : Bytes, b : Bytes) : Int32
-          min_len = Math.min(a.size, b.size)
+        @[AlwaysInline]
+        private def compare_raw_bytes(p1 : Pointer(UInt8), l1 : Int32, p2 : Pointer(UInt8), l2 : Int32) : Int32
+          min_len = l1 < l2 ? l1 : l2
           if min_len > 0
-            c = Columnar::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), min_len.to_u64)
-            return c if c != 0
+            b1 = p1[0]
+            b2 = p2[0]
+            return b1.to_i32 - b2.to_i32 if b1 != b2
+            if min_len > 1
+              c = Columnar::AlignedLibC.memcmp((p1 + 1).as(Void*), (p2 + 1).as(Void*), (min_len - 1).to_u64)
+              return c if c != 0
+            end
           end
-          a.size <=> b.size
+          l1 <=> l2
+        end
+
+        private def compare_bytes(a : Bytes, b : Bytes) : Int32
+          compare_raw_bytes(a.to_unsafe, a.size, b.to_unsafe, b.size)
         end
       end
 
@@ -1548,7 +1761,7 @@ module Querious
         getter data_page_version : Int32
 
         def initialize(
-          @compression : Compression = Compression::Gzip,
+          @compression : Compression = Compression::Zstd,
           @row_group_size : Int32 = 65_536,
           @use_dictionary : Bool = false,
           @data_page_version : Int32 = 1,
@@ -1613,6 +1826,11 @@ module Querious
           schema = stream.schema
           io.write(MAGIC)
 
+          # Precompute SchemaElement tree once for all row groups & footer
+          schema_elems = Array(SchemaElement).new(schema.size + 1)
+          schema_elems << SchemaElement.new("schema", num_children: schema.size)
+          schema.fields.each { |f| schema_elems << SchemaElement.from_querious_field(f) }
+
           row_groups = [] of RowGroupMeta
           total_rows = 0_i64
           buffered = [] of Columnar::RecordBatch
@@ -1628,7 +1846,7 @@ module Querious
               buffered << batch
               buffered_rows += batch.row_count
               if buffered_rows >= options.row_group_size
-                rg = write_row_group(io, buffered, schema, pool, options, scratch)
+                rg = write_row_group(io, buffered, schema, schema_elems, pool, options, scratch)
                 row_groups << rg
                 total_rows += rg.num_rows
                 buffered.each(&.release)
@@ -1638,7 +1856,7 @@ module Querious
             end
 
             unless buffered.empty?
-              rg = write_row_group(io, buffered, schema, pool, options, scratch)
+              rg = write_row_group(io, buffered, schema, schema_elems, pool, options, scratch)
               row_groups << rg
               total_rows += rg.num_rows
               buffered.each(&.release)
@@ -1649,10 +1867,66 @@ module Querious
             scratch.close
           end
 
-          # Build SchemaElement tree: root element + leaf column elements
-          schema_elems = [SchemaElement.new("schema", num_children: schema.size)]
+          write_footer(io, schema_elems, total_rows, row_groups, options)
+          total_rows
+        end
+
+        # Direct in-memory batch writer avoiding fiber/channel stream overhead.
+        # Does NOT take ownership of caller-supplied `batches`.
+        def self.write_batches(
+          batches : Array(Columnar::RecordBatch),
+          schema : Columnar::Schema,
+          io : IO,
+          pool : Columnar::MemoryPool,
+          options : WriterOptions = WriterOptions.new,
+        ) : Int64
+          io.write(MAGIC)
+
+          schema_elems = Array(SchemaElement).new(schema.size + 1)
+          schema_elems << SchemaElement.new("schema", num_children: schema.size)
           schema.fields.each { |f| schema_elems << SchemaElement.from_querious_field(f) }
 
+          row_groups = [] of RowGroupMeta
+          total_rows = 0_i64
+          buffered = [] of Columnar::RecordBatch
+          buffered_rows = 0
+          scratch = Scratch.new(options.compression.zstd?)
+
+          begin
+            batches.each do |batch|
+              next if batch.empty?
+              buffered << batch
+              buffered_rows += batch.row_count
+              if buffered_rows >= options.row_group_size
+                rg = write_row_group(io, buffered, schema, schema_elems, pool, options, scratch)
+                row_groups << rg
+                total_rows += rg.num_rows
+                buffered.clear
+                buffered_rows = 0
+              end
+            end
+
+            unless buffered.empty?
+              rg = write_row_group(io, buffered, schema, schema_elems, pool, options, scratch)
+              row_groups << rg
+              total_rows += rg.num_rows
+              buffered.clear
+            end
+          ensure
+            scratch.close
+          end
+
+          write_footer(io, schema_elems, total_rows, row_groups, options)
+          total_rows
+        end
+
+        private def self.write_footer(
+          io : IO,
+          schema_elems : Array(SchemaElement),
+          total_rows : Int64,
+          row_groups : Array(RowGroupMeta),
+          options : WriterOptions,
+        ) : Nil
           meta_version = options.data_page_version == 2 ? 2 : 1
           meta = FileMetaData.new(schema_elems, total_rows, row_groups, version: meta_version)
           footer_io = IO::Memory.new
@@ -1662,26 +1936,31 @@ module Querious
           io.write(footer_bytes)
           io.write_bytes(footer_bytes.size.to_i32, IO::ByteFormat::LittleEndian)
           io.write(MAGIC)
-
-          total_rows
         end
 
         private def self.write_row_group(
           io : IO,
           chunks : Array(Columnar::RecordBatch),
           schema : Columnar::Schema,
+          schema_elems : Array(SchemaElement),
           pool : Columnar::MemoryPool,
           options : WriterOptions,
           scratch : Scratch,
         ) : RowGroupMeta
-          dense = Columnar::Kernels.concat_batches(chunks, schema, pool)
+          owned_dense = false
+          dense = if chunks.size == 1 && chunks[0].selection.nil?
+                    chunks[0]
+                  else
+                    owned_dense = true
+                    Columnar::Kernels.concat_batches(chunks, schema, pool)
+                  end
           begin
             col_metas = Array(ColumnChunkMeta).new(schema.size)
             total_uncompressed = 0_i64
 
             schema.fields.each_with_index do |field, idx|
               col = dense[idx]
-              se = SchemaElement.from_querious_field(field)
+              se = schema_elems[idx + 1]
 
               dict_page_offset : Int64? = nil
               dict_uncomp_total = 0_i64
@@ -1840,7 +2119,7 @@ module Querious
 
             RowGroupMeta.new(col_metas, total_uncompressed, dense.row_count.to_i64)
           ensure
-            dense.release
+            dense.release if owned_dense
           end
         end
       end
