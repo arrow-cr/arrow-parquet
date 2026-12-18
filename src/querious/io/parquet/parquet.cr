@@ -512,7 +512,7 @@ module Querious
                 null_c
               )
             end
-          when Columnar::Utf8ViewArray
+          when Columnar::Utf8ViewArray, Columnar::BinaryViewArray
             has_val = false
             min_ptr = Pointer(UInt8).null
             min_len = 0
@@ -1585,7 +1585,7 @@ module Querious
             encode_float(col, Float32, UInt32, null_c)
           when Columnar::Float64Array
             encode_float(col, Float64, UInt64, null_c)
-          when Columnar::Utf8ViewArray
+          when Columnar::Utf8ViewArray, Columnar::BinaryViewArray
             encode_byte_array(col, null_c)
           else
             # Boolean and List fall back to PLAIN per Parquet spec
@@ -1694,7 +1694,7 @@ module Querious
           {dict_io.to_slice, dict_map.size, indices, stats}
         end
 
-        private def encode_byte_array(col : Columnar::Utf8ViewArray, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics}
+        private def encode_byte_array(col : Columnar::Utf8ViewArray | Columnar::BinaryViewArray, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics}
           dict_map = Hash(Bytes, UInt32).new
           dict_io = IO::Memory.new
           indices = Array(UInt32).new(col.length - null_count.to_i32)
@@ -2403,7 +2403,7 @@ module Querious
               end
             end
             Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, num_values), validity, num_values)
-          when Columnar::Utf8ViewArray
+          when Columnar::Utf8ViewArray, Columnar::BinaryViewArray
             builder = Columnar::Utf8ViewArrayBuilder.new(num_values, pool: pool)
             begin
               idx_pos = 0
