@@ -3,6 +3,30 @@ module Querious
     module Parquet
       @[Link("zstd", pkg_config: "libzstd")]
       lib LibParquetZstd
+        alias CCtx = Void*
+        alias DCtx = Void*
+
+        fun create_cctx = ZSTD_createCCtx : CCtx
+        fun free_cctx = ZSTD_freeCCtx(cctx : CCtx) : LibC::SizeT
+        fun compress_cctx = ZSTD_compressCCtx(
+          cctx : CCtx,
+          dst : Void*,
+          dst_capacity : LibC::SizeT,
+          src : Void*,
+          src_size : LibC::SizeT,
+          compression_level : LibC::Int,
+        ) : LibC::SizeT
+
+        fun create_dctx = ZSTD_createDCtx : DCtx
+        fun free_dctx = ZSTD_freeDCtx(dctx : DCtx) : LibC::SizeT
+        fun decompress_dctx = ZSTD_decompressDCtx(
+          dctx : DCtx,
+          dst : Void*,
+          dst_capacity : LibC::SizeT,
+          src : Void*,
+          src_size : LibC::SizeT,
+        ) : LibC::SizeT
+
         fun compress = ZSTD_compress(
           dst : Void*,
           dst_capacity : LibC::SizeT,
@@ -24,10 +48,54 @@ module Querious
       module ZstdCodec
         extend self
 
-        def compress(src : Bytes, level : Int32 = 3) : Bytes
-          bound = LibParquetZstd.compress_bound(src.size.to_u64).to_i32
-          dst = Bytes.new(bound)
-          res = LibParquetZstd.compress(
+        MAX_POOLED_CTXS = 32
+        @@cctx_mutex = Mutex.new
+        @@cctx_pool = [] of LibParquetZstd::CCtx
+        @@dctx_mutex = Mutex.new
+        @@dctx_pool = [] of LibParquetZstd::DCtx
+
+        @[AlwaysInline]
+        def compress_bound(src_size : Int32) : Int32
+          LibParquetZstd.compress_bound(src_size.to_u64).to_i32
+        end
+
+        def acquire_cctx : LibParquetZstd::CCtx
+          cctx = @@cctx_mutex.synchronize { @@cctx_pool.pop? }
+          cctx || LibParquetZstd.create_cctx
+        end
+
+        def release_cctx(cctx : LibParquetZstd::CCtx) : Nil
+          kept = @@cctx_mutex.synchronize do
+            if @@cctx_pool.size < MAX_POOLED_CTXS
+              @@cctx_pool << cctx
+              true
+            else
+              false
+            end
+          end
+          LibParquetZstd.free_cctx(cctx) unless kept
+        end
+
+        def acquire_dctx : LibParquetZstd::DCtx
+          dctx = @@dctx_mutex.synchronize { @@dctx_pool.pop? }
+          dctx || LibParquetZstd.create_dctx
+        end
+
+        def release_dctx(dctx : LibParquetZstd::DCtx) : Nil
+          kept = @@dctx_mutex.synchronize do
+            if @@dctx_pool.size < MAX_POOLED_CTXS
+              @@dctx_pool << dctx
+              true
+            else
+              false
+            end
+          end
+          LibParquetZstd.free_dctx(dctx) unless kept
+        end
+
+        def compress_with_ctx(cctx : LibParquetZstd::CCtx, src : Bytes, dst : Bytes, level : Int32 = 1) : Int32
+          res = LibParquetZstd.compress_cctx(
+            cctx,
             dst.to_unsafe.as(Void*),
             dst.size.to_u64,
             src.to_unsafe.as(Void*),
@@ -38,13 +106,13 @@ module Querious
             msg = String.new(LibParquetZstd.get_error_name(res))
             raise Error.new("Parquet Zstd compression failed: #{msg}")
           end
-          dst[0, res.to_i32]
+          res.to_i32
         end
 
-        def decompress(src : Bytes, expected_size : Int32) : Bytes
-          return Bytes.empty if expected_size == 0
-          dst = Bytes.new(expected_size)
-          res = LibParquetZstd.decompress(
+        def decompress_with_ctx(dctx : LibParquetZstd::DCtx, src : Bytes, dst : Bytes) : Int32
+          return 0 if dst.empty?
+          res = LibParquetZstd.decompress_dctx(
+            dctx,
             dst.to_unsafe.as(Void*),
             dst.size.to_u64,
             src.to_unsafe.as(Void*),
@@ -54,7 +122,31 @@ module Querious
             msg = String.new(LibParquetZstd.get_error_name(res))
             raise Error.new("Parquet Zstd decompression failed: #{msg}")
           end
-          dst[0, res.to_i32]
+          res.to_i32
+        end
+
+        def compress(src : Bytes, level : Int32 = 1) : Bytes
+          bound = compress_bound(src.size)
+          dst = Bytes.new(bound)
+          cctx = acquire_cctx
+          begin
+            written = compress_with_ctx(cctx, src, dst, level)
+            dst[0, written]
+          ensure
+            release_cctx(cctx)
+          end
+        end
+
+        def decompress(src : Bytes, expected_size : Int32) : Bytes
+          return Bytes.empty if expected_size == 0
+          dst = Bytes.new(expected_size)
+          dctx = acquire_dctx
+          begin
+            written = decompress_with_ctx(dctx, src, dst)
+            dst[0, written]
+          ensure
+            release_dctx(dctx)
+          end
         end
       end
 
