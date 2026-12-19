@@ -68,6 +68,97 @@ module Querious
         DataPageV2     = 3
       end
 
+      # Parquet Bloom filter algorithm union field IDs (parquet.thrift `union BloomFilterAlgorithm`)
+      enum BloomFilterAlgorithm : Int32
+        Unknown    = 0
+        SplitBlock = 1
+      end
+
+      # Parquet Bloom filter hash strategy union field IDs (parquet.thrift `union BloomFilterHash`)
+      enum BloomFilterHash : Int32
+        Unknown = 0
+        XxHash  = 1
+      end
+
+      # Parquet Bloom filter compression union field IDs (parquet.thrift `union BloomFilterCompression`)
+      enum BloomFilterCompression : Int32
+        Unknown      = 0
+        Uncompressed = 1
+      end
+
+      # Apache Parquet `BloomFilterHeader` Thrift struct stored immediately before the raw SBBF bitset.
+      struct BloomFilterHeader
+        property num_bytes : Int32
+        property algorithm : BloomFilterAlgorithm
+        property hash : BloomFilterHash
+        property compression : BloomFilterCompression
+
+        def initialize(
+          @num_bytes : Int32,
+          @algorithm : BloomFilterAlgorithm = BloomFilterAlgorithm::SplitBlock,
+          @hash : BloomFilterHash = BloomFilterHash::XxHash,
+          @compression : BloomFilterCompression = BloomFilterCompression::Uncompressed,
+        )
+        end
+
+        def supported? : Bool
+          @algorithm.split_block? && @hash.xx_hash? && @compression.uncompressed?
+        end
+
+        def write_thrift(w : ThriftCompact::Writer) : Nil
+          w.write_struct_begin
+          w.write_i32_field(1_i16, @num_bytes)
+          # field 2: BloomFilterAlgorithm union -> 1: SplitBlockAlgorithm {}
+          w.write_struct_field_begin(2_i16)
+          w.write_struct_field_begin(@algorithm.value.to_i16)
+          w.write_struct_end
+          w.write_struct_end
+          # field 3: BloomFilterHash union -> 1: XxHash {}
+          w.write_struct_field_begin(3_i16)
+          w.write_struct_field_begin(@hash.value.to_i16)
+          w.write_struct_end
+          w.write_struct_end
+          # field 4: BloomFilterCompression union -> 1: Uncompressed {}
+          w.write_struct_field_begin(4_i16)
+          w.write_struct_field_begin(@compression.value.to_i16)
+          w.write_struct_end
+          w.write_struct_end
+          w.write_struct_end
+        end
+
+        def self.read_thrift(r : ThriftCompact::Reader) : BloomFilterHeader
+          num_bytes = 0
+          alg = BloomFilterAlgorithm::Unknown
+          hash = BloomFilterHash::Unknown
+          comp = BloomFilterCompression::Unknown
+
+          r.read_struct do |fid, wt|
+            case fid
+            when 1 then num_bytes = r.read_i32
+            when 2
+              r.read_struct do |afid, awt|
+                alg = BloomFilterAlgorithm.from_value?(afid.to_i32) || BloomFilterAlgorithm::Unknown
+                r.skip(awt)
+              end
+            when 3
+              r.read_struct do |hfid, hwt|
+                hash = BloomFilterHash.from_value?(hfid.to_i32) || BloomFilterHash::Unknown
+                r.skip(hwt)
+              end
+            when 4
+              r.read_struct do |cfid, cwt|
+                comp = BloomFilterCompression.from_value?(cfid.to_i32) || BloomFilterCompression::Unknown
+                r.skip(cwt)
+              end
+            else
+              r.skip(wt)
+            end
+          end
+
+          new(num_bytes, alg, hash, comp)
+        end
+      end
+
       struct ColumnStatistics
         property min_value : Bytes?
         property max_value : Bytes?
@@ -338,6 +429,8 @@ module Querious
         property data_page_offset : Int64
         property statistics : ColumnStatistics?
         property dictionary_page_offset : Int64?
+        property bloom_filter_offset : Int64?
+        property bloom_filter_length : Int32?
 
         def initialize(
           @physical_type : PhysicalType,
@@ -350,6 +443,8 @@ module Querious
           @data_page_offset : Int64,
           @statistics : ColumnStatistics? = nil,
           @dictionary_page_offset : Int64? = nil,
+          @bloom_filter_offset : Int64? = nil,
+          @bloom_filter_length : Int32? = nil,
         )
         end
 
@@ -375,6 +470,12 @@ module Querious
             w.write_field_header(12_i16, ThriftCompact::STRUCT)
             st.write_thrift(w)
           end
+          if bf_off = @bloom_filter_offset
+            w.write_i64_field(14_i16, bf_off)
+          end
+          if bf_len = @bloom_filter_length
+            w.write_i32_field(15_i16, bf_len)
+          end
           w.write_struct_end # ColumnMetaData
           w.write_struct_end # ColumnChunk
         end
@@ -390,6 +491,8 @@ module Querious
           offset = 0_i64
           dict_offset : Int64? = nil
           stats : ColumnStatistics? = nil
+          bf_offset : Int64? = nil
+          bf_length : Int32? = nil
 
           r.read_struct do |fid, wt|
             if fid == 3 # meta_data
@@ -409,6 +512,8 @@ module Querious
                 when  9 then offset = r.read_i64
                 when 11 then dict_offset = r.read_i64
                 when 12 then stats = ColumnStatistics.read_thrift(r)
+                when 14 then bf_offset = r.read_i64
+                when 15 then bf_length = r.read_i32
                 else         r.skip(mwt)
                 end
               end
@@ -417,7 +522,7 @@ module Querious
             end
           end
 
-          new(pt, encs, path, codec, num_vals, uncomp, comp, offset, stats, dict_offset)
+          new(pt, encs, path, codec, num_vals, uncomp, comp, offset, stats, dict_offset, bf_offset, bf_length)
         end
       end
 

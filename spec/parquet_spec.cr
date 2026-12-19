@@ -732,6 +732,236 @@ describe "Querious Native Apache Parquet Reader & Writer" do
     )
     se_bin.to_querious_field.data_type.should eq(Querious::Columnar::DataType.binary_view)
   end
+
+  it "encodes and decodes Apache Parquet spec-compliant BloomFilterHeader and ColumnMetaData fields 14 & 15" do
+    hdr_io = IO::Memory.new
+    hdr = Querious::IOFormat::Parquet::BloomFilterHeader.new(32)
+    hdr.write_thrift(Querious::IOFormat::Parquet::ThriftCompact::Writer.new(hdr_io))
+    wire = hdr_io.to_slice
+
+    # Exact Thrift Compact wire bytes per parquet.thrift BloomFilterHeader:
+    # field 1 (i32 = 32 -> zigzag 64 = 0x40): 0x15 0x40
+    # field 2 (union -> field 1 SplitBlockAlgorithm {}): 0x1C 0x1C 0x00 0x00
+    # field 3 (union -> field 1 XxHash {}):              0x1C 0x1C 0x00 0x00
+    # field 4 (union -> field 1 Uncompressed {}):        0x1C 0x1C 0x00 0x00
+    # stop:                                              0x00
+    expected = Bytes[
+      0x15_u8, 0x40_u8,
+      0x1C_u8, 0x1C_u8, 0x00_u8, 0x00_u8,
+      0x1C_u8, 0x1C_u8, 0x00_u8, 0x00_u8,
+      0x1C_u8, 0x1C_u8, 0x00_u8, 0x00_u8,
+      0x00_u8,
+    ]
+    wire.should eq(expected)
+
+    decoded = Querious::IOFormat::Parquet::BloomFilterHeader.read_thrift(
+      Querious::IOFormat::Parquet::ThriftCompact::Reader.new(IO::Memory.new(wire, writable: false))
+    )
+    decoded.num_bytes.should eq(32)
+    decoded.algorithm.should eq(Querious::IOFormat::Parquet::BloomFilterAlgorithm::SplitBlock)
+    decoded.hash.should eq(Querious::IOFormat::Parquet::BloomFilterHash::XxHash)
+    decoded.compression.should eq(Querious::IOFormat::Parquet::BloomFilterCompression::Uncompressed)
+    decoded.supported?.should be_true
+
+    # Round-trip ColumnChunkMeta fields 14 (bloom_filter_offset) and 15 (bloom_filter_length)
+    col_io = IO::Memory.new
+    cm = Querious::IOFormat::Parquet::ColumnChunkMeta.new(
+      physical_type: Querious::IOFormat::Parquet::PhysicalType::ByteArray,
+      encodings: [Querious::IOFormat::Parquet::Encoding::Plain],
+      path_in_schema: ["trace_id"],
+      codec: Querious::IOFormat::Parquet::Compression::Snappy,
+      num_values: 100_i64,
+      total_uncompressed_size: 4096_i64,
+      total_compressed_size: 2048_i64,
+      data_page_offset: 4_i64,
+      bloom_filter_offset: 2052_i64,
+      bloom_filter_length: 1039,
+    )
+    cm.write_thrift(Querious::IOFormat::Parquet::ThriftCompact::Writer.new(col_io))
+    cm2 = Querious::IOFormat::Parquet::ColumnChunkMeta.read_thrift(
+      Querious::IOFormat::Parquet::ThriftCompact::Reader.new(IO::Memory.new(col_io.to_slice, writable: false))
+    )
+    cm2.bloom_filter_offset.should eq(2052_i64)
+    cm2.bloom_filter_length.should eq(1039)
+  end
+
+  it "prunes 4 of 5 overlapping-min/max row groups via Parquet Split-Block Bloom Filters for = and IN predicates with caching" do
+    with_checked_pool do |pool|
+      inner = Querious::IOStore::MemoryObjectStore.new
+      schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+        Querious::Columnar::Field.new("span_id", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("payload", Querious::Columnar::DataType.utf8_view, nullable: true),
+      ])
+
+      rg_count = 5
+      rg_rows = 200
+      batches = Array(Querious::Columnar::RecordBatch).new(rg_count) do |g|
+        trace_ids = Array(String).new(rg_rows) do |i|
+          if i == 0
+            # Anchor min across every row group to force 100% overlapping min/max stats
+            "00000000-0000-0000-0000-000000000000"
+          elsif i == rg_rows - 1
+            # Anchor max across every row group to force 100% overlapping min/max stats
+            "ffffffff-ffff-ffff-ffff-ffffffffffff"
+          else
+            # High-cardinality UUID unique to row group `g`
+            "#{g.to_s(16).rjust(8, '0')}-#{i.to_s(16).rjust(4, '0')}-4000-8000-#{(g * 100_000 + i).to_s(16).rjust(12, '0')}"
+          end
+        end
+        span_ids = Array(Int64).new(rg_rows) do |i|
+          if i == 0
+            0_i64
+          elsif i == rg_rows - 1
+            1_000_000_000_i64
+          else
+            (g + 1).to_i64 * 10_000_i64 + i.to_i64
+          end
+        end
+        payloads = Array(String?).new(rg_rows) { |i| i % 20 == 0 ? nil : "span-payload-rg#{g}-row#{i}-#{"x" * 32}" }
+
+        Querious::Columnar::RecordBatch.new(schema, [
+          Querious::Columnar::Utf8ViewArray.from_values(trace_ids, pool: pool).as(Querious::Columnar::ColumnArray),
+          Querious::Columnar::Int64Array.from_values(span_ids, pool: pool).as(Querious::Columnar::ColumnArray),
+          Querious::Columnar::Utf8ViewArray.from_nullable(payloads, pool: pool).as(Querious::Columnar::ColumnArray),
+        ])
+      end
+
+      w_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      w_session.object_stores.register("raw", inner)
+      src = w_session.register_batches("src_traces", schema, batches)
+      opts = Querious::IOFormat::Parquet::WriterOptions.new(
+        compression: Querious::IOFormat::Parquet::Compression::Snappy,
+        row_group_size: rg_rows,
+        bloom_filter_columns: ["trace_id", "span_id"],
+        bloom_filter_fpp: 0.001,
+      )
+      w_session.write_parquet(w_session.sql("SELECT * FROM src_traces"), "raw://traces_bloom.parquet", opts).should eq((rg_count * rg_rows).to_i64)
+      src.release
+
+      range_store = RangeOnlyParquetStore.new(inner)
+      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session.object_stores.register("s3bf", range_store)
+
+      pq = session.register_parquet("traces", "s3bf://traces_bloom.parquet")
+      pq.metadata.row_groups.size.should eq(5)
+      pq.metadata.row_groups.each do |rg|
+        rg.columns[0].bloom_filter_offset.should_not be_nil
+        rg.columns[0].bloom_filter_length.should_not be_nil
+        rg.columns[1].bloom_filter_offset.should_not be_nil
+        rg.columns[1].bloom_filter_length.should_not be_nil
+        rg.columns[2].bloom_filter_offset.should be_nil
+        rg.columns[2].bloom_filter_length.should be_nil
+      end
+
+      # Target UUID lives strictly in row group 3; min/max ranges overlap 100% across all 5 row groups
+      target_rg3 = "00000003-002a-4000-8000-#{(3 * 100_000 + 42).to_s(16).rjust(12, '0')}"
+      eq_filter = Querious.col("trace_id").eq(target_rg3)
+      pq.metadata.row_groups.each do |rg|
+        Querious::IOFormat::Parquet::RowGroupPruner.can_prune?(rg, pq.schema, [eq_filter]).should be_false
+      end
+
+      # 1. Equality (=) predicate: Bloom filter prunes 4 of 5 row groups!
+      q1 = session.sql("SELECT trace_id, span_id FROM traces WHERE trace_id = '#{target_rg3}'")
+      phys1 = session.create_physical_plan(q1)
+      exp1 = phys1.explain
+      exp1.should contain("row_groups=1/5")
+      exp1.should contain("pruned=4")
+      exp1.should contain("bloom_pruned=4")
+
+      out1 = session.collect(q1)
+      begin
+        rows1 = out1.sum(&.row_count)
+        rows1.should eq(1)
+        out1[0]["trace_id"].as(Querious::Columnar::Utf8ViewArray)[0].should eq(target_rg3)
+        out1[0]["span_id"].as(Querious::Columnar::Int64Array).raw_value(0).should eq(40_042_i64)
+      ensure
+        out1.each(&.release)
+      end
+      range_store.full_get_calls.should eq(0)
+      misses_after_q1 = pq.bloom_cache.misses
+      misses_after_q1.should eq(5_i64)
+
+      # 2. Second query on `trace_id` hits in-memory BloomFilterCache with zero additional Bloom I/O
+      target_rg1 = "00000001-0007-4000-8000-#{(1 * 100_000 + 7).to_s(16).rjust(12, '0')}"
+      target_rg4 = "00000004-0063-4000-8000-#{(4 * 100_000 + 99).to_s(16).rjust(12, '0')}"
+      q2 = session.sql("SELECT trace_id, span_id FROM traces WHERE trace_id IN ('#{target_rg1}', '#{target_rg4}') ORDER BY span_id")
+      phys2 = session.create_physical_plan(q2)
+      exp2 = phys2.explain
+      exp2.should contain("row_groups=2/5")
+      exp2.should contain("pruned=3")
+      exp2.should contain("bloom_pruned=3")
+      pq.bloom_cache.misses.should eq(misses_after_q1)
+      pq.bloom_cache.hits.should be >= 5_i64
+
+      out2 = session.collect(q2)
+      begin
+        got_ids = [] of Int64
+        out2.each do |b|
+          col = b["span_id"].as(Querious::Columnar::Int64Array)
+          b.row_count.times { |i| got_ids << col.raw_value(i) }
+        end
+        got_ids.should eq([20_007_i64, 50_099_i64])
+      ensure
+        out2.each(&.release)
+      end
+
+      # 3. IN (...) with absent values prunes all 5 of 5 row groups!
+      q3 = session.sql("SELECT trace_id FROM traces WHERE trace_id IN ('99999999-0000-4000-8000-000000000001', '99999999-0000-4000-8000-000000000002')")
+      phys3 = session.create_physical_plan(q3)
+      phys3.explain.should contain("row_groups=0/5")
+      phys3.explain.should contain("bloom_pruned=5")
+      out3 = session.collect(q3)
+      begin
+        out3.sum(&.row_count).should eq(0)
+      ensure
+        out3.each(&.release)
+      end
+
+      # 4. Equality (=) on Int64 `span_id` prunes 4 of 5 row groups via SBBF!
+      q4 = session.sql("SELECT span_id FROM traces WHERE span_id = 30015")
+      phys4 = session.create_physical_plan(q4)
+      phys4.explain.should contain("row_groups=1/5")
+      phys4.explain.should contain("bloom_pruned=4")
+      out4 = session.collect(q4)
+      begin
+        out4.sum(&.row_count).should eq(1)
+        out4[0]["span_id"].as(Querious::Columnar::Int64Array).raw_value(0).should eq(30_015_i64)
+      ensure
+        out4.each(&.release)
+      end
+      range_store.full_get_calls.should eq(0)
+    end
+  end
+
+  it "roundtrips pointer-based Snappy codec across edge cases (empty, tiny, offset=1 RLE, short overlap, long matches, random)" do
+    codec = Querious::IOFormat::Parquet::SnappyCodec
+    cases = [
+      Bytes.empty,
+      "a".to_slice,
+      "hello!".to_slice,
+      ("A" * 4096).to_slice,                                              # offset == 1 memset fast path
+      ("ab" * 2048).to_slice,                                             # offset == 2 overlap copy
+      ("abc" * 1500).to_slice,                                            # offset == 3 overlap copy
+      ("abcd1234" * 1000).to_slice,                                       # offset == 8 8-byte unaligned loop
+      ("the-quick-brown-fox-jumps-over-" * 200).to_slice,                 # offset > 16 long matches
+      Bytes.new(8192) { |i| ((i.to_u32 &* 2654435761_u32) >> 24).to_u8 }, # high-entropy incompressible
+    ]
+
+    cases.each do |input|
+      comp = codec.compress(input)
+      codec.uncompressed_length(comp).should eq(input.size)
+      codec.decompress(comp).should eq(input)
+
+      # Also verify decompress_into
+      if input.size > 0
+        dst = Bytes.new(input.size)
+        written = codec.decompress_into(comp, dst.to_unsafe, dst.size)
+        written.should eq(input.size)
+        dst.should eq(input)
+      end
+    end
+  end
 end
 
 private class RangeOnlyParquetStore

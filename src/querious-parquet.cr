@@ -1,4 +1,5 @@
 require "querious-engine"
+require "querious-bloom"
 require "./querious/io/parquet/thrift"
 require "./querious/io/parquet/metadata"
 require "./querious/io/parquet/parquet"

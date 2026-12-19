@@ -1,5 +1,6 @@
 require "compress/gzip"
 require "json"
+require "querious-bloom"
 require "./metadata"
 require "./codecs"
 require "querious-engine"
@@ -367,6 +368,113 @@ module Querious
           end
 
           result
+        end
+
+        # Pointer-based RLE/Bit-Packed hybrid dictionary index decoder writing directly
+        # into `out_ptr` (capacity >= `count`), avoiding per-run `Bytes` and `IO::Memory` allocations.
+        def decode_rle_hybrid_indices_bytes(
+          data : Bytes,
+          offset : Int32,
+          bit_width : Int32,
+          count : Int32,
+          out_ptr : Pointer(UInt32),
+        ) : Nil
+          return if count <= 0
+          if bit_width == 0
+            Intrinsics.memset(out_ptr.as(Void*), 0_u8, (count * sizeof(UInt32)).to_u64, false)
+            return
+          end
+
+          ptr = data.to_unsafe
+          limit = data.size
+          pos = offset
+          out_i = 0
+          byte_width = (bit_width + 7) // 8
+          mask = bit_width == 32 ? 0xFFFF_FFFF_u64 : ((1_u64 << bit_width) - 1_u64)
+
+          while out_i < count
+            header, pos = read_uvarint_ptr(ptr, pos, limit)
+            if (header & 1_u64) == 0_u64
+              # RLE run
+              run_len = (header >> 1).to_i32
+              val = 0_u32
+              k = 0
+              while k < byte_width
+                b = pos < limit ? ptr[pos] : 0_u8
+                pos += 1 if pos < limit
+                val |= (b.to_u32 << (k * 8))
+                k += 1
+              end
+              take = Math.min(run_len, count - out_i)
+              t = 0
+              while t < take
+                out_ptr[out_i + t] = val
+                t += 1
+              end
+              out_i += take
+            else
+              # Bit-packed run: (header >> 1) groups of 8 values
+              groups = (header >> 1).to_i32
+              num_bytes = groups * bit_width
+              raise Error.new("Unexpected EOF in RLE bit-packed dictionary indices") if pos + num_bytes > limit
+              bp = ptr + pos
+              pos += num_bytes
+
+              if bit_width <= 8
+                # Each group of 8 values fits in <= 8 bytes (a single UInt64!)
+                g = 0
+                while g < groups && out_i < count
+                  grp_ptr = bp + g * bit_width
+                  word = 0_u64
+                  b_i = 0
+                  while b_i < bit_width
+                    word |= grp_ptr[b_i].to_u64 << (b_i * 8)
+                    b_i += 1
+                  end
+                  rem = count - out_i
+                  if rem >= 8
+                    out_ptr[out_i] = (word & mask).to_u32
+                    out_ptr[out_i + 1] = ((word >> bit_width) & mask).to_u32
+                    out_ptr[out_i + 2] = ((word >> (bit_width * 2)) & mask).to_u32
+                    out_ptr[out_i + 3] = ((word >> (bit_width * 3)) & mask).to_u32
+                    out_ptr[out_i + 4] = ((word >> (bit_width * 4)) & mask).to_u32
+                    out_ptr[out_i + 5] = ((word >> (bit_width * 5)) & mask).to_u32
+                    out_ptr[out_i + 6] = ((word >> (bit_width * 6)) & mask).to_u32
+                    out_ptr[out_i + 7] = ((word >> (bit_width * 7)) & mask).to_u32
+                    out_i += 8
+                  else
+                    v_i = 0
+                    while v_i < rem
+                      out_ptr[out_i + v_i] = ((word >> (bit_width * v_i)) & mask).to_u32
+                      v_i += 1
+                    end
+                    out_i += rem
+                  end
+                  g += 1
+                end
+              else
+                bit_pos = 0
+                total_vals = groups * 8
+                v_i = 0
+                while v_i < total_vals && out_i < count
+                  val = 0_u64
+                  bits_read = 0
+                  while bits_read < bit_width
+                    byte_idx = bit_pos >> 3
+                    bit_off = bit_pos & 7
+                    avail = Math.min(8 - bit_off, bit_width - bits_read)
+                    chunk = ((bp[byte_idx].to_u64 >> bit_off) & ((1_u64 << avail) - 1_u64))
+                    val |= (chunk << bits_read)
+                    bit_pos += avail
+                    bits_read += avail
+                  end
+                  out_ptr[out_i] = (val & mask).to_u32
+                  out_i += 1
+                  v_i += 1
+                end
+              end
+            end
+          end
         end
 
         # Encodes dictionary indices in Parquet RLE/Bit-Packed hybrid format
@@ -783,10 +891,12 @@ module Querious
             end
             {Columnar::PrimitiveArray(T).new(buf, num_values, nil, dt), byte_len}
           else
+            non_null = num_values - validity.null_count
+            needed_bytes = non_null * elem_size
+            raise IO::EOFError.new if needed_bytes > data.size
             buf = Columnar::AlignedBuffer.allocate(num_values * elem_size, pool: pool, zero: true)
             dst = buf.as_ptr(T)
             src = data.to_unsafe
-            src_len = data.size
             pos = 0
             begin
               if validity.bit_offset == 0
@@ -797,13 +907,11 @@ module Querious
                   base = w_idx << 6
                   if w == 0xFFFF_FFFF_FFFF_FFFF_u64
                     chunk_bytes = 64 * elem_size
-                    raise IO::EOFError.new if pos + chunk_bytes > src_len
                     Columnar::AlignedLibC.memcpy((dst + base).as(Void*), (src + pos).as(Void*), chunk_bytes.to_u64)
                     pos += chunk_bytes
                   else
                     while w != 0_u64
                       tz = w.trailing_zeros_count
-                      raise IO::EOFError.new if pos + elem_size > src_len
                       val = uninitialized T
                       Intrinsics.memcpy(pointerof(val).as(Void*), (src + pos).as(Void*), elem_size.to_u64, false)
                       dst[base + tz] = val
@@ -818,7 +926,6 @@ module Querious
                   w = words[full_words] & ((1_u64 << rem_bits) - 1_u64)
                   while w != 0_u64
                     tz = w.trailing_zeros_count
-                    raise IO::EOFError.new if pos + elem_size > src_len
                     val = uninitialized T
                     Intrinsics.memcpy(pointerof(val).as(Void*), (src + pos).as(Void*), elem_size.to_u64, false)
                     dst[rem_start + tz] = val
@@ -829,7 +936,6 @@ module Querious
               else
                 num_values.times do |i|
                   next if validity.null?(i)
-                  raise IO::EOFError.new if pos + elem_size > src_len
                   val = uninitialized T
                   Intrinsics.memcpy(pointerof(val).as(Void*), (src + pos).as(Void*), elem_size.to_u64, false)
                   dst[i] = val
@@ -925,14 +1031,17 @@ module Querious
         ) : {Columnar::ColumnArray, Int32}
           views_buf = Columnar::AlignedBuffer.allocate(num_values.to_i64 * sizeof(Columnar::StringView), pool: pool, zero: false)
           views_ptr = views_buf.as_ptr(Columnar::StringView)
-          data_builder : Columnar::BufferBuilder? = nil
+          out_buf : Columnar::AlignedBuffer? = nil
+          out_ptr = Pointer(UInt8).null
+          out_off = 0
           src = data.to_unsafe
           src_len = data.size
           pos = 0
 
           begin
             if validity.nil?
-              num_values.times do |i|
+              i = 0
+              while i < num_values
                 raise IO::EOFError.new if pos + 4 > src_len
                 slen = 0_i32
                 Intrinsics.memcpy(pointerof(slen).as(Void*), (src + pos).as(Void*), 4_u64, false)
@@ -941,20 +1050,28 @@ module Querious
                 if slen <= Columnar::StringView::INLINE_MAX_LEN
                   views_ptr[i] = Columnar::StringView.make_inline(src + pos, slen)
                 else
-                  db = data_builder ||= Columnar::BufferBuilder.new(Math.max(4096, src_len - pos), pool: pool)
-                  off = db.byte_length.to_i32
-                  db.append_bytes(src + pos, slen)
-                  views_ptr[i] = Columnar::StringView.make_outline(src + pos, slen, 0, off)
+                  if out_buf.nil?
+                    # All remaining out-of-line string payloads fit in `src_len - pos` bytes!
+                    ob = Columnar::AlignedBuffer.allocate((src_len - pos).to_i64, pool: pool, zero: false)
+                    out_buf = ob
+                    out_ptr = ob.data_ptr
+                  end
+                  Intrinsics.memcpy((out_ptr + out_off).as(Void*), (src + pos).as(Void*), slen.to_u64, false)
+                  views_ptr[i] = Columnar::StringView.make_outline(src + pos, slen, 0, out_off)
+                  out_off += slen
                 end
                 pos += slen
+                i += 1
               end
             else
               v_zero_off = validity.bit_offset == 0
               v_bytes = validity.buffer.data_ptr
-              num_values.times do |i|
+              i = 0
+              while i < num_values
                 is_valid = v_zero_off ? (((v_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : validity.valid?(i)
                 unless is_valid
                   views_ptr[i] = Columnar::StringView.new
+                  i += 1
                   next
                 end
                 raise IO::EOFError.new if pos + 4 > src_len
@@ -965,17 +1082,28 @@ module Querious
                 if slen <= Columnar::StringView::INLINE_MAX_LEN
                   views_ptr[i] = Columnar::StringView.make_inline(src + pos, slen)
                 else
-                  db = data_builder ||= Columnar::BufferBuilder.new(Math.max(4096, src_len - pos), pool: pool)
-                  off = db.byte_length.to_i32
-                  db.append_bytes(src + pos, slen)
-                  views_ptr[i] = Columnar::StringView.make_outline(src + pos, slen, 0, off)
+                  if out_buf.nil?
+                    ob = Columnar::AlignedBuffer.allocate((src_len - pos).to_i64, pool: pool, zero: false)
+                    out_buf = ob
+                    out_ptr = ob.data_ptr
+                  end
+                  Intrinsics.memcpy((out_ptr + out_off).as(Void*), (src + pos).as(Void*), slen.to_u64, false)
+                  views_ptr[i] = Columnar::StringView.make_outline(src + pos, slen, 0, out_off)
+                  out_off += slen
                 end
                 pos += slen
+                i += 1
               end
             end
 
-            data_bufs = if db = data_builder
-                          [db.finish]
+            data_bufs = if ob = out_buf
+                          if out_off < ob.byte_length
+                            sliced = ob.slice(0, out_off)
+                            ob.release
+                            [sliced]
+                          else
+                            [ob]
+                          end
                         else
                           [] of Columnar::AlignedBuffer
                         end
@@ -986,7 +1114,7 @@ module Querious
             end
             {col, pos}
           rescue ex
-            data_builder.try(&.release)
+            out_buf.try(&.release)
             views_buf.release
             raise ex
           end
@@ -1420,12 +1548,64 @@ module Querious
         end
       end
 
+      # Thread-safe in-memory cache of decoded Parquet `SplitBlockBloomFilter`s
+      # keyed by `{file_path, row_group_index, column_index}`.
+      class BloomFilterCache
+        private struct Entry
+          getter filter : Bloom::SplitBlockBloomFilter?
+
+          def initialize(@filter : Bloom::SplitBlockBloomFilter?)
+          end
+        end
+
+        @mutex = Mutex.new
+        @entries = Hash({String, Int32, Int32}, Entry).new
+        @hits = Atomic(Int64).new(0_i64)
+        @misses = Atomic(Int64).new(0_i64)
+
+        def hits : Int64
+          @hits.get
+        end
+
+        def misses : Int64
+          @misses.get
+        end
+
+        def size : Int32
+          @mutex.synchronize { @entries.size }
+        end
+
+        def clear : Nil
+          @mutex.synchronize { @entries.clear }
+        end
+
+        def fetch(
+          path : String,
+          row_group_idx : Int32,
+          col_idx : Int32,
+          & : -> Bloom::SplitBlockBloomFilter?
+        ) : Bloom::SplitBlockBloomFilter?
+          key = {path, row_group_idx, col_idx}
+          if cached = @mutex.synchronize { @entries[key]? }
+            @hits.add(1_i64)
+            return cached.filter
+          end
+          @misses.add(1_i64)
+          loaded = yield
+          @mutex.synchronize do
+            @entries[key] = Entry.new(loaded)
+          end
+          loaded
+        end
+      end
+
       # Evaluates pushed-down predicates against Parquet `RowGroupMeta` min/max
-      # statistics to prune entire row groups before reading any page bytes.
+      # statistics and (when present) Apache Parquet Split-Block Bloom Filters
+      # to prune entire row groups before reading any column page bytes.
       module RowGroupPruner
         extend self
 
-        # Returns `true` if the row group can be safely skipped (provably zero matches).
+        # Returns `true` if the row group can be safely skipped by min/max stats alone.
         def can_prune?(
           rg : RowGroupMeta,
           schema : Columnar::Schema,
@@ -1434,34 +1614,87 @@ module Querious
           filters.any? { |f| filter_prunes_rg?(rg, schema, f) }
         end
 
+        # Two-stage pruning: evaluates zero-I/O min/max statistics first, then
+        # consults Parquet Split-Block Bloom Filters (loaded via the yielded
+        # `col_idx -> SplitBlockBloomFilter?` callback) ONLY for row groups not
+        # already pruned by min/max stats.
+        # Returns `{pruned, via_bloom}`.
+        def prune_row_group(
+          rg : RowGroupMeta,
+          schema : Columnar::Schema,
+          filters : Array(LogicalExpr),
+          &bloom_loader : Int32 -> Bloom::SplitBlockBloomFilter?
+        ) : {Bool, Bool}
+          return {false, false} if filters.empty?
+          return {true, false} if can_prune?(rg, schema, filters)
+
+          filters.each do |f|
+            if bloom_filter_prunes_rg?(rg, schema, f, &bloom_loader)
+              return {true, true}
+            end
+          end
+          {false, false}
+        end
+
         private def filter_prunes_rg?(
           rg : RowGroupMeta,
           schema : Columnar::Schema,
           expr : LogicalExpr,
         ) : Bool
-          return false unless expr.is_a?(BinaryExpr)
-          if expr.op.and?
-            return filter_prunes_rg?(rg, schema, expr.left) || filter_prunes_rg?(rg, schema, expr.right)
-          end
-          return false unless expr.op.comparison?
+          case expr
+          when BinaryExpr
+            if expr.op.and?
+              return filter_prunes_rg?(rg, schema, expr.left) || filter_prunes_rg?(rg, schema, expr.right)
+            elsif expr.op.or?
+              return filter_prunes_rg?(rg, schema, expr.left) && filter_prunes_rg?(rg, schema, expr.right)
+            end
+            return false unless expr.op.comparison?
 
-          col_name : String? = nil
-          lit : ScalarValue? = nil
-          op = expr.op
+            col_name : String? = nil
+            lit : ScalarValue? = nil
+            op = expr.op
 
-          if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
-            col_name = expr.left.as(ColumnExpr).name
-            lit = expr.right.as(LiteralExpr).value
-          elsif expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr)
-            col_name = expr.right.as(ColumnExpr).name
-            lit = expr.left.as(LiteralExpr).value
-            op = flip_op(op)
+            if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
+              col_name = expr.left.as(ColumnExpr).name
+              lit = expr.right.as(LiteralExpr).value
+            elsif expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr)
+              col_name = expr.right.as(ColumnExpr).name
+              lit = expr.left.as(LiteralExpr).value
+              op = flip_op(op)
+            else
+              return false
+            end
+
+            return false if lit.nil? || lit.null?
+            compare_stats_prunes?(rg, schema, col_name, lit, op)
+          when InListExpr
+            return false if expr.negated?
+            col_expr = expr.expr.as?(ColumnExpr)
+            return false unless col_expr
+            return false if expr.list.empty?
+
+            has_non_null = false
+            expr.list.each do |item|
+              lit_expr = item.as?(LiteralExpr)
+              return false unless lit_expr
+              lit = lit_expr.value
+              next if lit.null?
+              has_non_null = true
+              return false unless compare_stats_prunes?(rg, schema, col_expr.name, lit, BinaryOp::Eq)
+            end
+            has_non_null
           else
-            return false
+            false
           end
+        end
 
-          return false if lit.nil? || lit.null?
-
+        private def compare_stats_prunes?(
+          rg : RowGroupMeta,
+          schema : Columnar::Schema,
+          col_name : String,
+          lit : ScalarValue,
+          op : BinaryOp,
+        ) : Bool
           col_idx = schema.index_of?(col_name)
           return false unless col_idx
           stats = rg.columns[col_idx].statistics
@@ -1530,6 +1763,141 @@ module Querious
           end
         rescue CastError
           false
+        end
+
+        private def bloom_filter_prunes_rg?(
+          rg : RowGroupMeta,
+          schema : Columnar::Schema,
+          expr : LogicalExpr,
+          &bloom_loader : Int32 -> Bloom::SplitBlockBloomFilter?
+        ) : Bool
+          case expr
+          when BinaryExpr
+            if expr.op.and?
+              return bloom_filter_prunes_rg?(rg, schema, expr.left, &bloom_loader) ||
+                bloom_filter_prunes_rg?(rg, schema, expr.right, &bloom_loader)
+            elsif expr.op.or?
+              left_pruned = filter_prunes_rg?(rg, schema, expr.left) ||
+                            bloom_filter_prunes_rg?(rg, schema, expr.left, &bloom_loader)
+              return false unless left_pruned
+              return filter_prunes_rg?(rg, schema, expr.right) ||
+                bloom_filter_prunes_rg?(rg, schema, expr.right, &bloom_loader)
+            end
+            return false unless expr.op.eq?
+
+            col_name : String? = nil
+            lit : ScalarValue? = nil
+            if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
+              col_name = expr.left.as(ColumnExpr).name
+              lit = expr.right.as(LiteralExpr).value
+            elsif expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr)
+              col_name = expr.right.as(ColumnExpr).name
+              lit = expr.left.as(LiteralExpr).value
+            else
+              return false
+            end
+
+            return false if lit.nil? || lit.null?
+            col_idx = schema.index_of?(col_name)
+            return false unless col_idx
+            col_meta = rg.columns[col_idx]
+            return false unless col_meta.bloom_filter_offset
+
+            sbbf = yield col_idx
+            return false unless sbbf
+
+            dt = schema[col_idx].data_type
+            !bloom_might_contain_scalar?(sbbf, lit, dt)
+          when InListExpr
+            return false if expr.negated?
+            col_expr = expr.expr.as?(ColumnExpr)
+            return false unless col_expr
+            return false if expr.list.empty?
+
+            col_idx = schema.index_of?(col_expr.name)
+            return false unless col_idx
+            col_meta = rg.columns[col_idx]
+            return false unless col_meta.bloom_filter_offset
+
+            # Validate every IN item is a literal before loading the Bloom filter
+            lits = Array(ScalarValue).new(expr.list.size)
+            expr.list.each do |item|
+              lit_expr = item.as?(LiteralExpr)
+              return false unless lit_expr
+              lits << lit_expr.value unless lit_expr.value.null?
+            end
+            return false if lits.empty?
+
+            sbbf = yield col_idx
+            return false unless sbbf
+
+            dt = schema[col_idx].data_type
+            # Prune iff NO literal in the IN list might be present in this row group's SBBF
+            lits.none? { |lit| bloom_might_contain_scalar?(sbbf, lit, dt) }
+          else
+            false
+          end
+        end
+
+        # Probes `sbbf` using the exact Parquet physical-type XXH64 hash of `lit`
+        # cast to `dt`. Returns `true` conservatively when casting or type is unsupported
+        # so Bloom filtering never produces false negatives.
+        def bloom_might_contain_scalar?(
+          sbbf : Bloom::SplitBlockBloomFilter,
+          lit : ScalarValue,
+          dt : Columnar::DataType,
+        ) : Bool
+          return true if lit.null?
+          case dt.kind
+          when .int64?, .timestamp?, .duration?
+            v = lit.cast_to(Columnar::DataType.int64).value.as(Int64)
+            sbbf.might_contain_hash?(Bloom::Hasher.hash_i64(v))
+          when .uint64?
+            v = lit.cast_to(Columnar::DataType.uint64).value.as(UInt64)
+            sbbf.might_contain_hash?(Bloom::Hasher.hash_u64(v))
+          when .int8?, .int16?, .int32?, .date32?
+            v64 = lit.cast_to(Columnar::DataType.int64).value.as(Int64)
+            return false if v64 < Int32::MIN.to_i64 || v64 > Int32::MAX.to_i64
+            sbbf.might_contain_hash?(Bloom::Hasher.hash_i32(v64.to_i32))
+          when .uint8?, .uint16?, .uint32?
+            v64 = lit.cast_to(Columnar::DataType.uint64).value.as(UInt64)
+            return false if v64 > UInt32::MAX.to_u64
+            sbbf.might_contain_hash?(Bloom::Hasher.hash_u32(v64.to_u32))
+          when .float32?
+            v = lit.cast_to(Columnar::DataType.float32).value.as(Float32)
+            return true if v.nan?
+            if v == 0.0_f32
+              sbbf.might_contain_hash?(Bloom::Hasher.hash_f32(0.0_f32)) ||
+                sbbf.might_contain_hash?(Bloom::Hasher.hash_f32(-0.0_f32))
+            else
+              sbbf.might_contain_hash?(Bloom::Hasher.hash_f32(v))
+            end
+          when .float64?
+            v = lit.cast_to(Columnar::DataType.float64).value.as(Float64)
+            return true if v.nan?
+            if v == 0.0_f64
+              sbbf.might_contain_hash?(Bloom::Hasher.hash_f64(0.0_f64)) ||
+                sbbf.might_contain_hash?(Bloom::Hasher.hash_f64(-0.0_f64))
+            else
+              sbbf.might_contain_hash?(Bloom::Hasher.hash_f64(v))
+            end
+          when .utf8_view?
+            v = lit.value.as?(String)
+            return true unless v
+            sbbf.might_contain_hash?(Bloom::Hasher.hash_string(v))
+          when .binary_view?
+            v = lit.value.as?(Bytes)
+            return true unless v
+            sbbf.might_contain_hash?(Bloom::Hasher.hash_slice(v))
+          when .boolean?
+            v = lit.value.as?(Bool)
+            return true if v.nil?
+            sbbf.might_contain_hash?(Bloom::Hasher.hash_u32(v ? 1_u32 : 0_u32))
+          else
+            true
+          end
+        rescue CastError | OverflowError
+          true
         end
 
         private def flip_op(op : BinaryOp) : BinaryOp
@@ -1759,23 +2127,28 @@ module Querious
         getter row_group_size : Int32
         getter? use_dictionary : Bool
         getter data_page_version : Int32
+        getter bloom_filter_columns : Array(String)
+        getter bloom_filter_fpp : Float64
 
         def initialize(
           @compression : Compression = Compression::Zstd,
           @row_group_size : Int32 = 65_536,
           @use_dictionary : Bool = false,
           @data_page_version : Int32 = 1,
+          @bloom_filter_columns : Array(String) = [] of String,
+          @bloom_filter_fpp : Float64 = 0.01,
         )
         end
       end
 
-      # Spec-compliant Apache Parquet 1.0 streaming writer.
+      # Spec-compliant Apache Parquet 1.0/2.0 streaming writer with optional Split-Block Bloom Filters.
       class Writer
         private class Scratch
           property page_io : IO::Memory
           property values_io : IO::Memory
           property header_io : IO::Memory
           property comp_buf : Bytes
+          property snappy_ht : Slice(Int32)?
           property zstd_cctx : LibParquetZstd::CCtx?
 
           def initialize(use_zstd : Bool)
@@ -1783,6 +2156,7 @@ module Querious
             @values_io = IO::Memory.new(65_536)
             @header_io = IO::Memory.new(128)
             @comp_buf = Bytes.empty
+            @snappy_ht = nil
             @zstd_cctx = use_zstd ? ZstdCodec.acquire_cctx : nil
           end
 
@@ -1791,7 +2165,13 @@ module Querious
             when .uncompressed?
               raw
             when .snappy?
-              SnappyCodec.compress(raw)
+              bound = SnappyCodec.max_compressed_length(raw.size)
+              if @comp_buf.size < bound
+                @comp_buf = Bytes.new(Math.max(bound, @comp_buf.size * 2))
+              end
+              ht = @snappy_ht ||= Slice(Int32).new(SnappyCodec::HASH_SIZE, -1)
+              written = SnappyCodec.compress_into(raw, @comp_buf.to_unsafe, ht)
+              @comp_buf[0, written]
             when .gzip?
               buf = IO::Memory.new
               Compress::Gzip::Writer.open(buf) { |gz| gz.write(raw) }
@@ -1957,6 +2337,8 @@ module Querious
           begin
             col_metas = Array(ColumnChunkMeta).new(schema.size)
             total_uncompressed = 0_i64
+            has_bloom_cols = !options.bloom_filter_columns.empty?
+            pending_blooms = has_bloom_cols ? Array({Int32, Bloom::SplitBlockBloomFilter}).new : nil
 
             schema.fields.each_with_index do |field, idx|
               col = dense[idx]
@@ -1970,6 +2352,17 @@ module Querious
               stats : ColumnStatistics
 
               dict_res = options.use_dictionary? ? DictionaryEncoder.encode_column(col) : nil
+
+              if has_bloom_cols && options.bloom_filter_columns.includes?(field.name) && Bloom::Hasher.supported_type?(field.data_type)
+                ndv = if dr = dict_res
+                        dr[1].to_i64
+                      else
+                        (col.length - col.null_count).to_i64
+                      end
+                sbbf = Bloom::SplitBlockBloomFilter.for_expected_ndv(ndv, options.bloom_filter_fpp)
+                sbbf.insert_column(col)
+                pending_blooms.not_nil! << {idx, sbbf}
+              end
 
               # Fast single-buffer path for DataPage V1 without dictionary encoding:
               # write definition levels + PLAIN values directly into scratch.page_io (zero extra copy!).
@@ -2117,6 +2510,27 @@ module Querious
               )
             end
 
+            # Write Apache Parquet BloomFilterHeader + raw SBBF bitset after the row group's
+            # column chunks so column chunks remain contiguous for sequential scans.
+            if blooms = pending_blooms
+              blooms.each do |col_idx, sbbf|
+                bf_offset = io.pos.to_i64
+                bitset = sbbf.to_bytes
+                bf_header = BloomFilterHeader.new(bitset.size)
+                header_io = scratch.header_io
+                header_io.clear
+                bf_header.write_thrift(ThriftCompact::Writer.new(header_io))
+                header_bytes = header_io.to_slice
+                io.write(header_bytes)
+                io.write(bitset)
+                bf_length = header_bytes.size + bitset.size
+                meta = col_metas[col_idx]
+                meta.bloom_filter_offset = bf_offset
+                meta.bloom_filter_length = bf_length
+                col_metas[col_idx] = meta
+              end
+            end
+
             RowGroupMeta.new(col_metas, total_uncompressed, dense.row_count.to_i64)
           ensure
             dense.release if owned_dense
@@ -2128,22 +2542,30 @@ module Querious
       module Reader
         extend self
 
-        MAX_FOOTER_BYTES = 64 * 1024 * 1024
-        MAX_PAGE_BYTES   = 256 * 1024 * 1024
+        MAX_FOOTER_BYTES       = 64 * 1024 * 1024
+        MAX_PAGE_BYTES         = 256 * 1024 * 1024
+        MAX_BLOOM_FILTER_BYTES = 128 * 1024 * 1024 + 1024
+        FOOTER_TAIL_READ_BYTES = 8_192_i64
 
         def read_metadata(io : IO) : FileMetaData
           # Parquet layout: PAR1 ... [FileMetaData] [4-byte LE footer len] PAR1
+          if io.is_a?(IO::Memory)
+            return read_metadata_from_bytes(Bytes.new(io.buffer, io.bytesize))
+          end
+
           io.seek(0, IO::Seek::End)
           file_size = io.pos.to_i64
           raise Error.new("Parquet file too small (#{file_size} bytes)") if file_size < 12_i64
 
-          io.seek(file_size - 8_i64, IO::Seek::Set)
-          footer_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
-          magic = Bytes.new(4)
-          io.read_fully(magic)
-          raise Error.new("Invalid Parquet trailing magic") unless magic == MAGIC
-          if footer_len < 0 || footer_len > MAX_FOOTER_BYTES || footer_len.to_i64 > file_size - 12_i64
-            raise Error.new("Invalid Parquet footer length: #{footer_len} (file_size=#{file_size})")
+          tail_len = Math.min(file_size, FOOTER_TAIL_READ_BYTES).to_i32
+          io.seek(file_size - tail_len.to_i64, IO::Seek::Set)
+          tail = Bytes.new(tail_len)
+          io.read_fully(tail)
+
+          footer_len = parse_footer_tail(tail, file_size)
+          if footer_len + 8 <= tail_len
+            footer_slice = Bytes.new(tail.to_unsafe + (tail_len - 8 - footer_len), footer_len)
+            return FileMetaData.read_thrift(ThriftCompact::Reader.new(IO::Memory.new(footer_slice, writable: false)))
           end
 
           io.seek(file_size - 8_i64 - footer_len.to_i64, IO::Seek::Set)
@@ -2153,21 +2575,128 @@ module Querious
         end
 
         # Parses Parquet `FileMetaData` directly from an in-memory byte slice
-        # (e.g. returned by `ObjectStore#get_if_exists`).
+        # with zero buffer copies.
         def read_metadata_from_bytes(bytes : Bytes) : FileMetaData
-          read_metadata(IO::Memory.new(bytes, writable: false))
+          file_size = bytes.size.to_i64
+          raise Error.new("Parquet file too small (#{file_size} bytes)") if file_size < 12_i64
+          footer_len = parse_footer_tail(bytes, file_size)
+          footer_slice = Bytes.new(bytes.to_unsafe + (bytes.size - 8 - footer_len), footer_len)
+          FileMetaData.read_thrift(ThriftCompact::Reader.new(IO::Memory.new(footer_slice, writable: false)))
         end
 
-        # Reads Parquet footer metadata using a streaming seekable IO (such as
-        # `RangeReadIO` on S3/HTTP or `CachingObjectStore`) without downloading
-        # the full object.
+        # Reads Parquet footer metadata using a single tail range read (8 KiB)
+        # without downloading the full object.
         def read_metadata(store : IOStore::ObjectStore, path : String) : FileMetaData
+          if store.is_a?(IOStore::MemoryObjectStore)
+            return read_metadata_from_bytes(store.get(path))
+          end
+
+          file_size = store.head_size(path)
+          raise Error.new("Parquet file too small (#{file_size} bytes)") if file_size < 12_i64
+
+          tail_len = Math.min(file_size, FOOTER_TAIL_READ_BYTES)
+          tail_off = file_size - tail_len
+          tail = store.get_range(path, tail_off, tail_len)
+          footer_len = parse_footer_tail(tail, file_size)
+
+          if footer_len.to_i64 + 8_i64 <= tail.size.to_i64
+            footer_slice = Bytes.new(tail.to_unsafe + (tail.size - 8 - footer_len), footer_len)
+            return FileMetaData.read_thrift(ThriftCompact::Reader.new(IO::Memory.new(footer_slice, writable: false)))
+          end
+
+          footer_off = file_size - 8_i64 - footer_len.to_i64
+          prefix_len = tail_off - footer_off
+          prefix = store.get_range(path, footer_off, prefix_len)
+          footer_bytes = Bytes.new(footer_len)
+          prefix.copy_to(footer_bytes) if prefix.size > 0
+          tail_footer_bytes = footer_len - prefix.size
+          if tail_footer_bytes > 0
+            tail[0, tail_footer_bytes].copy_to(footer_bytes[prefix.size, tail_footer_bytes])
+          end
+          FileMetaData.read_thrift(ThriftCompact::Reader.new(IO::Memory.new(footer_bytes, writable: false)))
+        end
+
+        private def parse_footer_tail(tail : Bytes, file_size : Int64) : Int32
+          raise Error.new("Parquet footer tail too small (#{tail.size} bytes)") if tail.size < 8
+          magic_off = tail.size - 4
+          unless tail[magic_off] == 'P'.ord.to_u8 &&
+                 tail[magic_off + 1] == 'A'.ord.to_u8 &&
+                 tail[magic_off + 2] == 'R'.ord.to_u8 &&
+                 tail[magic_off + 3] == '1'.ord.to_u8
+            raise Error.new("Invalid Parquet trailing magic")
+          end
+          footer_len = 0_i32
+          Intrinsics.memcpy(pointerof(footer_len).as(Void*), (tail.to_unsafe + (tail.size - 8)).as(Void*), 4_u64, false)
+          if footer_len < 0 || footer_len > MAX_FOOTER_BYTES || footer_len.to_i64 > file_size - 12_i64
+            raise Error.new("Invalid Parquet footer length: #{footer_len} (file_size=#{file_size})")
+          end
+          footer_len
+        end
+
+        # Reads and parses an Apache Parquet Split-Block Bloom Filter (`BloomFilterHeader + bitset`)
+        # from `io` at `chunk.bloom_filter_offset`. Returns `nil` if absent or unsupported.
+        def read_bloom_filter(io : IO, chunk : ColumnChunkMeta) : Bloom::SplitBlockBloomFilter?
+          bf_off = chunk.bloom_filter_offset
+          return nil unless bf_off && bf_off >= 0_i64
+
+          if (bf_len = chunk.bloom_filter_length) && bf_len > 0 && bf_len <= MAX_BLOOM_FILTER_BYTES
+            if io.is_a?(IO::Memory)
+              return nil if bf_off + bf_len.to_i64 > io.bytesize.to_i64
+              return parse_bloom_filter_bytes(Bytes.new(io.buffer + bf_off.to_i32, bf_len))
+            end
+            io.seek(bf_off, IO::Seek::Set)
+            raw = Bytes.new(bf_len)
+            io.read_fully(raw)
+            return parse_bloom_filter_bytes(raw)
+          end
+
+          io.seek(bf_off, IO::Seek::Set)
+          header = BloomFilterHeader.read_thrift(ThriftCompact::Reader.new(io))
+          return nil unless header.supported?
+          nb = header.num_bytes
+          return nil if nb < Bloom::SplitBlockBloomFilter::MIN_BYTES ||
+                        nb > Bloom::SplitBlockBloomFilter::MAX_BYTES ||
+                        (nb % Bloom::SplitBlockBloomFilter::BYTES_PER_BLOCK) != 0
+          bitset = Bytes.new(nb)
+          io.read_fully(bitset)
+          Bloom::SplitBlockBloomFilter.from_bytes(bitset)
+        end
+
+        # Reads a Parquet Split-Block Bloom Filter from `store` using a single `get_range`
+        # call whenever `chunk.bloom_filter_length` is present.
+        def read_bloom_filter(
+          store : IOStore::ObjectStore,
+          path : String,
+          chunk : ColumnChunkMeta,
+        ) : Bloom::SplitBlockBloomFilter?
+          bf_off = chunk.bloom_filter_offset
+          return nil unless bf_off && bf_off >= 0_i64
+
+          if (bf_len = chunk.bloom_filter_length) && bf_len > 0 && bf_len <= MAX_BLOOM_FILTER_BYTES
+            raw = store.get_range(path, bf_off, bf_len.to_i64)
+            return parse_bloom_filter_bytes(raw)
+          end
+
           io = store.open_read_io(path)
           begin
-            read_metadata(io)
+            read_bloom_filter(io, chunk)
           ensure
             io.close
           end
+        end
+
+        private def parse_bloom_filter_bytes(raw : Bytes) : Bloom::SplitBlockBloomFilter?
+          return nil if raw.empty?
+          mem = IO::Memory.new(raw, writable: false)
+          header = BloomFilterHeader.read_thrift(ThriftCompact::Reader.new(mem))
+          return nil unless header.supported?
+          nb = header.num_bytes
+          return nil if nb < Bloom::SplitBlockBloomFilter::MIN_BYTES ||
+                        nb > Bloom::SplitBlockBloomFilter::MAX_BYTES ||
+                        (nb % Bloom::SplitBlockBloomFilter::BYTES_PER_BLOCK) != 0
+          pos = mem.pos
+          return nil if pos + nb > raw.size
+          Bloom::SplitBlockBloomFilter.from_bytes(Bytes.new(raw.to_unsafe + pos, nb))
         end
 
         # Single-RPC/cached conditional Parquet footer load: returns `nil` if
@@ -2186,7 +2715,15 @@ module Querious
         class Scratch
           property comp_buf : Bytes = Bytes.empty
           property decomp_buf : Bytes = Bytes.empty
+          property dict_idx_buf : Slice(UInt32) = Slice(UInt32).empty
           property zstd_dctx : LibParquetZstd::DCtx? = nil
+
+          def ensure_dict_idx_buf(count : Int32) : Pointer(UInt32)
+            if @dict_idx_buf.size < count
+              @dict_idx_buf = Slice(UInt32).new(Math.max(count, @dict_idx_buf.size * 2))
+            end
+            @dict_idx_buf.to_unsafe
+          end
 
           def read_slice(io : IO, len : Int32) : Bytes
             raise Error.new("Invalid Parquet page slice length: #{len}") if len < 0 || len > MAX_PAGE_BYTES
@@ -2214,7 +2751,18 @@ module Querious
             when .uncompressed?
               bytes
             when .snappy?
-              SnappyCodec.decompress(bytes)
+              return Bytes.empty if bytes.empty?
+              ulen = SnappyCodec.uncompressed_length(bytes)
+              return Bytes.empty if ulen == 0
+              if ulen < 0 || ulen > MAX_PAGE_BYTES
+                raise Error.new("Invalid Snappy uncompressed page size: #{ulen}")
+              end
+              if @decomp_buf.size < ulen
+                doubled = Math.min(@decomp_buf.size.to_i64 * 2_i64, MAX_PAGE_BYTES.to_i64).to_i32
+                @decomp_buf = Bytes.new(Math.max(ulen, doubled))
+              end
+              written = SnappyCodec.decompress_into(bytes, @decomp_buf.to_unsafe, ulen)
+              @decomp_buf[0, written]
             when .gzip?
               buf = IO::Memory.new(Math.min(uncompressed_size, 65_536))
               chunk = Bytes.new(16_384)
@@ -2296,7 +2844,7 @@ module Querious
                 end
 
                 val_slice = val_offset < page_bytes.size ? Bytes.new(page_bytes.to_unsafe + val_offset, page_bytes.size - val_offset) : Bytes.empty
-                parts << decode_page_values_bytes(val_slice, header.encoding, field.data_type, header.num_values, v1_non_null, v1_validity, dict_values, pool)
+                parts << decode_page_values_bytes(val_slice, header.encoding, field.data_type, header.num_values, v1_non_null, v1_validity, dict_values, pool, sc)
                 total_read += header.num_values.to_i64
               when .data_page_v2?
                 rep_len = header.repetition_levels_byte_length
@@ -2332,7 +2880,7 @@ module Querious
                   raise ex
                 end
 
-                parts << decode_page_values_bytes(decoded_val_bytes, header.encoding, field.data_type, header.num_values, v2_non_null, v2_validity, dict_values, pool)
+                parts << decode_page_values_bytes(decoded_val_bytes, header.encoding, field.data_type, header.num_values, v2_non_null, v2_validity, dict_values, pool, sc)
                 total_read += header.num_values.to_i64
               else
                 raise UnsupportedError.new("Unsupported Parquet page type #{header.page_type}")
@@ -2380,6 +2928,7 @@ module Querious
           validity : Columnar::ValidityBitmap?,
           dict_values : Columnar::ColumnArray?,
           pool : Columnar::MemoryPool,
+          sc : Scratch,
         ) : Columnar::ColumnArray
           begin
             case encoding
@@ -2387,10 +2936,10 @@ module Querious
               PlainCodec.decode_column_bytes(val_slice, dt, num_values, validity, pool)[0]
             when .plain_dictionary?, .rle_dictionary?
               dict = dict_values || raise Error.new("Parquet dictionary-encoded page missing DictionaryPage")
-              page_io = IO::Memory.new(val_slice, writable: false)
-              bit_width = (page_io.read_byte || 0_u8).to_i32
-              indices = RleDefLevels.decode_rle_hybrid_indices(page_io, bit_width, non_null_count)
-              gather_dictionary_values(dict, indices, dt, num_values, validity, pool)
+              bit_width = val_slice.empty? ? 0 : val_slice[0].to_i32
+              idx_ptr = sc.ensure_dict_idx_buf(non_null_count)
+              RleDefLevels.decode_rle_hybrid_indices_bytes(val_slice, 1, bit_width, non_null_count, idx_ptr)
+              gather_dictionary_values(dict, idx_ptr, dt, num_values, validity, pool)
             else
               raise UnsupportedError.new("Unsupported Parquet page encoding #{encoding}")
             end
@@ -2402,7 +2951,7 @@ module Querious
 
         private def gather_dictionary_values(
           dict : Columnar::ColumnArray,
-          indices : Array(UInt32),
+          indices : Pointer(UInt32),
           dt : Columnar::DataType,
           num_values : Int32,
           validity : Columnar::ValidityBitmap?,
@@ -2423,47 +2972,66 @@ module Querious
             words = Columnar::ValidityBitmap.words_for_bits(num_values)
             val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
             dst = val_buf.data_ptr
+            dict_len = dict.length
             idx_pos = 0
-            num_values.times do |i|
-              next if validity && validity.null?(i)
-              di = indices[idx_pos].to_i32
-              idx_pos += 1
-              if dict.raw_value(di)
-                dst[i >> 3] |= (1_u8 << (i & 7))
-              end
-            end
-            Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, num_values), validity, num_values)
-          when Columnar::Utf8ViewArray, Columnar::BinaryViewArray
-            builder = Columnar::Utf8ViewArrayBuilder.new(num_values, pool: pool)
             begin
-              idx_pos = 0
               num_values.times do |i|
-                if validity && validity.null?(i)
-                  builder.append_null
-                else
-                  di = indices[idx_pos].to_i32
-                  idx_pos += 1
-                  builder.append_bytes(dict.raw_bytes(di))
+                next if validity && validity.null?(i)
+                di = indices[idx_pos].to_i32
+                idx_pos += 1
+                raise Error.new("Parquet dictionary index #{di} out of bounds (#{dict_len})") if di < 0 || di >= dict_len
+                if dict.raw_value(di)
+                  dst[i >> 3] |= (1_u8 << (i & 7))
                 end
               end
-              validity.try(&.release)
-              utf8 = builder.finish
-              if dt.kind.binary_view? || dict.is_a?(SchemaEvolution::BinaryViewNullArray)
-                begin
-                  SchemaEvolution::BinaryViewNullArray.new(
-                    utf8.views.retain,
-                    utf8.data_buffers.map(&.retain),
-                    utf8.length,
-                    utf8.validity.try(&.retain),
-                  )
-                ensure
-                  utf8.release
+              Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, num_values), validity, num_values)
+            rescue ex
+              val_buf.release
+              raise ex
+            end
+          when Columnar::Utf8ViewArray, Columnar::BinaryViewArray
+            # Zero-copy dictionary gather: retain dict's out-of-line data_buffers directly
+            # and copy 16-byte StringView slots straight into a pre-allocated AlignedBuffer!
+            views_buf = Columnar::AlignedBuffer.allocate(num_values.to_i64 * sizeof(Columnar::StringView), pool: pool, zero: false)
+            dst_views = views_buf.as_ptr(Columnar::StringView)
+            dict_views = dict.views_ptr
+            dict_len = dict.length
+            begin
+              if validity.nil?
+                i = 0
+                while i < num_values
+                  di = indices[i].to_i32
+                  raise Error.new("Parquet dictionary index #{di} out of bounds (#{dict_len})") if di < 0 || di >= dict_len
+                  dst_views[i] = dict_views[di]
+                  i += 1
                 end
               else
-                utf8
+                v_zero = validity.bit_offset == 0
+                v_bytes = validity.buffer.data_ptr
+                idx_pos = 0
+                i = 0
+                while i < num_values
+                  is_valid = v_zero ? (((v_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : validity.valid?(i)
+                  if is_valid
+                    di = indices[idx_pos].to_i32
+                    idx_pos += 1
+                    raise Error.new("Parquet dictionary index #{di} out of bounds (#{dict_len})") if di < 0 || di >= dict_len
+                    dst_views[i] = dict_views[di]
+                  else
+                    dst_views[i] = Columnar::StringView.new
+                  end
+                  i += 1
+                end
+              end
+
+              retained_bufs = dict.data_buffers.map(&.retain)
+              if dt.kind.binary_view? || dict.is_a?(SchemaEvolution::BinaryViewNullArray)
+                SchemaEvolution::BinaryViewNullArray.new(views_buf, retained_bufs, num_values, validity)
+              else
+                Columnar::Utf8ViewArray.new(views_buf, retained_bufs, num_values, validity)
               end
             rescue ex
-              builder.release
+              views_buf.release
               raise ex
             end
           else
@@ -2474,7 +3042,7 @@ module Querious
         private def gather_dict_prim(
           dict : Columnar::PrimitiveArray(T),
           type : T.class,
-          indices : Array(UInt32),
+          indices : Pointer(UInt32),
           dt : Columnar::DataType,
           num_values : Int32,
           validity : Columnar::ValidityBitmap?,
@@ -2485,13 +3053,29 @@ module Querious
           src = dict.values_ptr
           dict_len = dict.length
           begin
-            idx_pos = 0
-            num_values.times do |i|
-              next if validity && validity.null?(i)
-              di = indices[idx_pos].to_i32
-              idx_pos += 1
-              raise Error.new("Parquet dictionary index #{di} out of bounds (#{dict_len})") if di < 0 || di >= dict_len
-              dst[i] = src[di]
+            if validity.nil?
+              i = 0
+              while i < num_values
+                di = indices[i].to_i32
+                raise Error.new("Parquet dictionary index #{di} out of bounds (#{dict_len})") if di < 0 || di >= dict_len
+                dst[i] = src[di]
+                i += 1
+              end
+            else
+              v_zero = validity.bit_offset == 0
+              v_bytes = validity.buffer.data_ptr
+              idx_pos = 0
+              i = 0
+              while i < num_values
+                is_valid = v_zero ? (((v_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : validity.valid?(i)
+                if is_valid
+                  di = indices[idx_pos].to_i32
+                  idx_pos += 1
+                  raise Error.new("Parquet dictionary index #{di} out of bounds (#{dict_len})") if di < 0 || di >= dict_len
+                  dst[i] = src[di]
+                end
+                i += 1
+              end
             end
             Columnar::PrimitiveArray(T).new(buf, num_values, validity, dt)
           rescue ex
@@ -2520,8 +3104,11 @@ module Querious
         end
       end
 
-      # Parquet `TableProvider` with projection pushdown, limit pushdown, and
-      # row-group min/max statistics pruning.
+      alias ParquetWriter = Writer
+      alias ParquetReader = Reader
+
+      # Parquet `TableProvider` with projection pushdown, limit pushdown,
+      # row-group min/max statistics pruning, and Apache Parquet Split-Block Bloom Filter pruning.
       class ParquetTable
         include TableProvider
 
@@ -2529,8 +3116,14 @@ module Querious
         getter path : String
         getter metadata : FileMetaData
         getter schema : Columnar::Schema
+        getter bloom_cache : BloomFilterCache
 
-        def initialize(@store : IOStore::ObjectStore, @path : String, metadata : FileMetaData? = nil)
+        def initialize(
+          @store : IOStore::ObjectStore,
+          @path : String,
+          metadata : FileMetaData? = nil,
+          @bloom_cache : BloomFilterCache = BloomFilterCache.new,
+        )
           @metadata = metadata || Reader.read_metadata(@store, @path)
           @schema = @metadata.to_querious_schema
         end
@@ -2554,12 +3147,22 @@ module Querious
         end
 
         private def prunable_filter?(expr : LogicalExpr) : Bool
-          return false unless expr.is_a?(BinaryExpr)
-          return prunable_filter?(expr.left) || prunable_filter?(expr.right) if expr.op.and?
-          expr.op.comparison? && (
-            (expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)) ||
-              (expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr))
-          )
+          case expr
+          when BinaryExpr
+            return prunable_filter?(expr.left) || prunable_filter?(expr.right) if expr.op.and?
+            return prunable_filter?(expr.left) && prunable_filter?(expr.right) if expr.op.or?
+            expr.op.comparison? && (
+              (expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)) ||
+                (expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr))
+            )
+          when InListExpr
+            !expr.negated? &&
+              expr.expr.is_a?(ColumnExpr) &&
+              !expr.list.empty? &&
+              expr.list.all?(&.is_a?(LiteralExpr))
+          else
+            false
+          end
         end
 
         def scan(
@@ -2567,7 +3170,7 @@ module Querious
           filters : Array(LogicalExpr),
           fetch : Int64?,
         ) : ExecutionPlan
-          ParquetScanExec.new(@store, @path, @metadata, @schema, projection, filters, fetch)
+          ParquetScanExec.new(@store, @path, @metadata, @schema, projection, filters, fetch, bloom_cache: @bloom_cache)
         end
       end
 
@@ -2581,9 +3184,11 @@ module Querious
         getter filters : Array(LogicalExpr)
         getter fetch : Int64?
         getter pruned_row_groups : Int32
+        getter bloom_pruned_row_groups : Int32
         getter partitions : Int32
 
         @active_row_groups : Array(RowGroupMeta)
+        @bloom_cache : BloomFilterCache?
 
         def initialize(
           @store : IOStore::ObjectStore,
@@ -2596,6 +3201,8 @@ module Querious
           @partitions : Int32 = 1,
           active_row_groups : Array(RowGroupMeta)? = nil,
           pruned_row_groups : Int32? = nil,
+          bloom_pruned_row_groups : Int32? = nil,
+          @bloom_cache : BloomFilterCache? = nil,
         )
           raise ArgumentError.new("ParquetScanExec partitions must be >= 1, got #{@partitions}") if @partitions < 1
           @schema = if proj = @projection
@@ -2606,17 +3213,32 @@ module Querious
           if precomputed = active_row_groups
             @active_row_groups = precomputed
             @pruned_row_groups = pruned_row_groups || 0
+            @bloom_pruned_row_groups = bloom_pruned_row_groups || 0
           else
             @active_row_groups = [] of RowGroupMeta
             pruned = 0
-            @metadata.row_groups.each do |rg|
-              if RowGroupPruner.can_prune?(rg, @full_schema, @filters)
+            bloom_pruned = 0
+            cache = @bloom_cache
+            @metadata.row_groups.each_with_index do |rg, rg_idx|
+              is_pruned, via_bloom = RowGroupPruner.prune_row_group(rg, @full_schema, @filters) do |col_idx|
+                col_meta = rg.columns[col_idx]
+                if c = cache
+                  c.fetch(@path, rg_idx, col_idx) do
+                    Reader.read_bloom_filter(@store, @path, col_meta)
+                  end
+                else
+                  Reader.read_bloom_filter(@store, @path, col_meta)
+                end
+              end
+              if is_pruned
                 pruned += 1
+                bloom_pruned += 1 if via_bloom
               else
                 @active_row_groups << rg
               end
             end
             @pruned_row_groups = pruned
+            @bloom_pruned_row_groups = bloom_pruned
           end
         end
 
@@ -2642,6 +3264,8 @@ module Querious
               partitions: eff,
               active_row_groups: @active_row_groups,
               pruned_row_groups: @pruned_row_groups,
+              bloom_pruned_row_groups: @bloom_pruned_row_groups,
+              bloom_cache: @bloom_cache,
             )
           else
             self
@@ -2737,6 +3361,7 @@ module Querious
           parts = ["ParquetScanExec: #{@path.inspect} row_groups=#{@active_row_groups.size}/#{@metadata.row_groups.size}"]
           parts << "partitions=#{@partitions}" if @partitions > 1
           parts << "pruned=#{@pruned_row_groups}" if @pruned_row_groups > 0
+          parts << "bloom_pruned=#{@bloom_pruned_row_groups}" if @bloom_pruned_row_groups > 0
           if proj = @projection
             parts << "projection=[#{proj.map { |i| @full_schema[i].name }.join(", ")}]"
           end

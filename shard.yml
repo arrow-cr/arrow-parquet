@@ -15,3 +15,6 @@ dependencies:
   querious-engine:
     github: querious-cr/engine
     branch: main
+  querious-bloom:
+    github: querious-cr/bloom
+    branch: main

@@ -23,20 +23,32 @@ module Querious
 
         class Writer
           @io : IO
-          @last_field_stack = [] of Int16
+          @last_field_stack = uninitialized StaticArray(Int16, 16)
+          @stack_depth : Int32 = 0
+          @overflow_stack : Array(Int16)? = nil
           @last_field_id : Int16 = 0_i16
 
           def initialize(@io : IO)
           end
 
           def write_struct_begin : Nil
-            @last_field_stack << @last_field_id
+            if @stack_depth < 16
+              @last_field_stack[@stack_depth] = @last_field_id
+            else
+              (@overflow_stack ||= [] of Int16) << @last_field_id
+            end
+            @stack_depth += 1
             @last_field_id = 0_i16
           end
 
           def write_struct_end : Nil
             @io.write_byte(STOP)
-            @last_field_id = @last_field_stack.pop
+            @stack_depth -= 1
+            @last_field_id = if @stack_depth < 16
+                               @last_field_stack[@stack_depth]
+                             else
+                               @overflow_stack.not_nil!.pop
+                             end
           end
 
           def write_field_header(field_id : Int16, wire_type : UInt8) : Nil
@@ -126,14 +138,21 @@ module Querious
 
         class Reader
           @io : IO
-          @last_field_stack = [] of Int16
+          @last_field_stack = uninitialized StaticArray(Int16, 16)
+          @stack_depth : Int32 = 0
+          @overflow_stack : Array(Int16)? = nil
           @last_field_id : Int16 = 0_i16
 
           def initialize(@io : IO)
           end
 
           def read_struct(&) : Nil
-            @last_field_stack << @last_field_id
+            if @stack_depth < 16
+              @last_field_stack[@stack_depth] = @last_field_id
+            else
+              (@overflow_stack ||= [] of Int16) << @last_field_id
+            end
+            @stack_depth += 1
             @last_field_id = 0_i16
             begin
               loop do
@@ -151,7 +170,12 @@ module Querious
                 yield field_id, wire_type
               end
             ensure
-              @last_field_id = @last_field_stack.pop
+              @stack_depth -= 1
+              @last_field_id = if @stack_depth < 16
+                                 @last_field_stack[@stack_depth]
+                               else
+                                 @overflow_stack.not_nil!.pop
+                               end
             end
           end
 
