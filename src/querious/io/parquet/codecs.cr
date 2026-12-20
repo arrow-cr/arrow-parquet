@@ -155,9 +155,11 @@ module Querious
       module SnappyCodec
         extend self
 
-        HASH_BITS       = 14
-        HASH_SIZE       = 1 << HASH_BITS
-        MAX_COPY_OFFSET = 65_535
+        HASH_BITS          = 14
+        HASH_SIZE          = 1 << HASH_BITS
+        MAX_BLOCK_SIZE     = 65_536
+        INPUT_MARGIN_BYTES =     15
+        MAX_COPY_OFFSET    = 65_535
 
         @[AlwaysInline]
         def max_compressed_length(src_size : Int32) : Int32
@@ -209,17 +211,52 @@ module Querious
         def compress_into(
           src : Bytes,
           dst_ptr : Pointer(UInt8),
-          hash_table : Slice(Int32)? = nil,
+          hash_table : Slice(UInt16)? = nil,
         ) : Int32
           n = src.size
           d = write_uvarint_ptr(dst_ptr, n.to_u64)
           return (d - dst_ptr).to_i32 if n == 0
 
           s = src.to_unsafe
-          if n < 8
-            d = emit_literal_ptr(d, s, n)
+          if n < 16
+            d = emit_literal_slow(d, s, n)
             return (d - dst_ptr).to_i32
           end
+
+          table_ptr = if ht = hash_table
+                        ht.to_unsafe
+                      else
+                        first_block = n < MAX_BLOCK_SIZE ? n : MAX_BLOCK_SIZE
+                        ht_bits = 8
+                        while ht_bits < HASH_BITS && (1 << ht_bits) < first_block
+                          ht_bits += 1
+                        end
+                        Slice(UInt16).new(1 << ht_bits, 0_u16).to_unsafe
+                      end
+
+          offset = 0
+          while offset < n
+            rem = n - offset
+            block_len = rem > MAX_BLOCK_SIZE ? MAX_BLOCK_SIZE : rem
+            d = compress_fragment(s + offset, block_len, d, table_ptr)
+            offset += block_len
+          end
+
+          (d - dst_ptr).to_i32
+        end
+
+        @[AlwaysInline]
+        private def hash_u32(v : UInt32, shift : Int32) : Int32
+          ((v &* 0x1e35a7bd_u32) >> shift).to_i32
+        end
+
+        private def compress_fragment(
+          s : Pointer(UInt8),
+          n : Int32,
+          d : Pointer(UInt8),
+          table_ptr : Pointer(UInt16),
+        ) : Pointer(UInt8)
+          return emit_literal_slow(d, s, n) if n < 16
 
           ht_bits = 8
           while ht_bits < HASH_BITS && (1 << ht_bits) < n
@@ -227,47 +264,78 @@ module Querious
           end
           ht_size = 1 << ht_bits
           shift = 32 - ht_bits
+          Intrinsics.memset(table_ptr.as(Void*), 0_u8, (ht_size << 1).to_u64, false)
 
-          table_ptr = if ht = hash_table
-                        Intrinsics.memset(ht.to_unsafe.as(Void*), 0xFF_u8, (ht_size * 4).to_u64, false)
-                        ht.to_unsafe
-                      else
-                        Slice(Int32).new(ht_size, -1).to_unsafe
-                      end
-
-          ip = 0
+          ip_limit = n - INPUT_MARGIN_BYTES
+          ip = 1
           next_emit = 0
-          ip_limit = n - 4
+          cur_u32 = load_u32_le(s + 1)
+          next_hash = hash_u32(cur_u32, shift)
 
-          while ip <= ip_limit
-            v = load_u32_le(s + ip)
-            h = ((v &* 0x1e35a7bd_u32) >> shift).to_i32
-            candidate = table_ptr[h]
-            table_ptr[h] = ip
+          loop do
+            skip = 32
+            candidate = 0
+            found = false
 
-            if candidate >= 0 && (ip - candidate) <= MAX_COPY_OFFSET && load_u32_le(s + candidate) == v
-              if ip > next_emit
-                d = emit_literal_ptr(d, s + next_emit, ip - next_emit)
+            loop do
+              ip_next = ip &+ (skip >> 5)
+              skip &+= 1
+              break if ip_next > ip_limit
+
+              next_u32 = load_u32_le(s + ip_next)
+              h = next_hash
+              next_hash = hash_u32(next_u32, shift)
+              candidate = table_ptr[h].to_i32
+              table_ptr[h] = ip.to_u16!
+              if load_u32_le(s + candidate) == cur_u32
+                found = true
+                break
               end
-
-              match_len = extend_match(s, candidate, ip, n)
-              d = emit_copy_ptr(d, ip - candidate, match_len)
-              ip += match_len
-              next_emit = ip
-              if ip <= ip_limit
-                v_prev = load_u32_le(s + ip - 1)
-                table_ptr[((v_prev &* 0x1e35a7bd_u32) >> shift).to_i32] = ip - 1
-              end
-            else
-              ip += 1 + ((ip - next_emit) >> 5)
+              ip = ip_next
+              cur_u32 = next_u32
             end
+
+            break unless found
+
+            if ip > next_emit
+              d = emit_literal_fast(d, s + next_emit, ip &- next_emit)
+            end
+
+            done_block = false
+            loop do
+              base_ip = ip
+              match_len = extend_match(s, candidate, ip, n)
+              ip &+= match_len
+              next_emit = ip
+              d = emit_copy_ptr(d, base_ip &- candidate, match_len)
+              if ip >= ip_limit
+                done_block = true
+                break
+              end
+
+              # Single 64-bit load covers s[ip-1 .. ip+6]
+              x = load_u64_le(s + (ip &- 1))
+              prev_u32 = x.to_u32!
+              curr_u32 = (x >> 8).to_u32!
+              table_ptr[hash_u32(prev_u32, shift)] = (ip &- 1).to_u16!
+              h = hash_u32(curr_u32, shift)
+              candidate = table_ptr[h].to_i32
+              table_ptr[h] = ip.to_u16!
+              if load_u32_le(s + candidate) != curr_u32
+                ip &+= 1
+                cur_u32 = (x >> 16).to_u32!
+                next_hash = hash_u32(cur_u32, shift)
+                break
+              end
+            end
+
+            break if done_block
           end
 
           if next_emit < n
-            d = emit_literal_ptr(d, s + next_emit, n - next_emit)
+            d = emit_literal_slow(d, s + next_emit, n - next_emit)
           end
-
-          (d - dst_ptr).to_i32
+          d
         end
 
         private def decompress_body(
@@ -407,49 +475,91 @@ module Querious
         private def extend_match(s : Pointer(UInt8), candidate : Int32, ip : Int32, n : Int32) : Int32
           match_len = 4
           {% unless flag?(:big_endian) %}
-            while ip + match_len + 8 <= n
-              diff = load_u64_le(s + candidate + match_len) ^ load_u64_le(s + ip + match_len)
+            limit8 = n &- 8
+            while (ip &+ match_len) <= limit8
+              diff = load_u64_le(s + (candidate &+ match_len)) ^ load_u64_le(s + (ip &+ match_len))
               if diff == 0_u64
-                match_len += 8
+                match_len &+= 8
               else
-                return match_len + (diff.trailing_zeros_count >> 3).to_i32
+                return match_len &+ (diff.trailing_zeros_count >> 3).to_i32!
               end
             end
           {% end %}
-          while ip + match_len < n && s[candidate + match_len] == s[ip + match_len]
-            match_len += 1
+          while (ip &+ match_len) < n && s[candidate &+ match_len] == s[ip &+ match_len]
+            match_len &+= 1
           end
           match_len
         end
 
         @[AlwaysInline]
-        private def emit_literal_ptr(d : Pointer(UInt8), lit : Pointer(UInt8), len : Int32) : Pointer(UInt8)
-          return d if len == 0
-          n = len - 1
+        private def emit_literal_fast(d : Pointer(UInt8), lit : Pointer(UInt8), len : Int32) : Pointer(UInt8)
+          n = len &- 1
           if n < 60
-            d.value = (n << 2).to_u8
+            d.value = (n << 2).to_u8!
             d += 1
+            if len <= 16
+              # Caller guarantees lit + 16 <= block_end and dst has >= 32 bytes margin
+              Intrinsics.memcpy(d.as(Void*), lit.as(Void*), 8_u64, false)
+              if len > 8
+                Intrinsics.memcpy((d + 8).as(Void*), (lit + 8).as(Void*), 8_u64, false)
+              end
+              return d + len
+            end
           elsif n < (1 << 8)
-            d[0] = (60 << 2).to_u8
-            d[1] = n.to_u8
+            d[0] = (60 << 2).to_u8!
+            d[1] = n.to_u8!
             d += 2
           elsif n < (1 << 16)
-            d[0] = (61 << 2).to_u8
-            d[1] = (n & 0xFF).to_u8
-            d[2] = ((n >> 8) & 0xFF).to_u8
+            d[0] = (61 << 2).to_u8!
+            d[1] = n.to_u8!
+            d[2] = (n >> 8).to_u8!
             d += 3
           elsif n < (1 << 24)
-            d[0] = (62 << 2).to_u8
-            d[1] = (n & 0xFF).to_u8
-            d[2] = ((n >> 8) & 0xFF).to_u8
-            d[3] = ((n >> 16) & 0xFF).to_u8
+            d[0] = (62 << 2).to_u8!
+            d[1] = n.to_u8!
+            d[2] = (n >> 8).to_u8!
+            d[3] = (n >> 16).to_u8!
             d += 4
           else
-            d[0] = (63 << 2).to_u8
-            d[1] = (n & 0xFF).to_u8
-            d[2] = ((n >> 8) & 0xFF).to_u8
-            d[3] = ((n >> 16) & 0xFF).to_u8
-            d[4] = ((n >> 24) & 0xFF).to_u8
+            d[0] = (63 << 2).to_u8!
+            d[1] = n.to_u8!
+            d[2] = (n >> 8).to_u8!
+            d[3] = (n >> 16).to_u8!
+            d[4] = (n >> 24).to_u8!
+            d += 5
+          end
+          Intrinsics.memcpy(d.as(Void*), lit.as(Void*), len.to_u64, false)
+          d + len
+        end
+
+        @[AlwaysInline]
+        private def emit_literal_slow(d : Pointer(UInt8), lit : Pointer(UInt8), len : Int32) : Pointer(UInt8)
+          return d if len == 0
+          n = len &- 1
+          if n < 60
+            d.value = (n << 2).to_u8!
+            d += 1
+          elsif n < (1 << 8)
+            d[0] = (60 << 2).to_u8!
+            d[1] = n.to_u8!
+            d += 2
+          elsif n < (1 << 16)
+            d[0] = (61 << 2).to_u8!
+            d[1] = n.to_u8!
+            d[2] = (n >> 8).to_u8!
+            d += 3
+          elsif n < (1 << 24)
+            d[0] = (62 << 2).to_u8!
+            d[1] = n.to_u8!
+            d[2] = (n >> 8).to_u8!
+            d[3] = (n >> 16).to_u8!
+            d += 4
+          else
+            d[0] = (63 << 2).to_u8!
+            d[1] = n.to_u8!
+            d[2] = (n >> 8).to_u8!
+            d[3] = (n >> 16).to_u8!
+            d[4] = (n >> 24).to_u8!
             d += 5
           end
           Intrinsics.memcpy(d.as(Void*), lit.as(Void*), len.to_u64, false)
@@ -458,18 +568,23 @@ module Querious
 
         @[AlwaysInline]
         private def emit_copy_ptr(d : Pointer(UInt8), offset : Int32, length : Int32) : Pointer(UInt8)
+          if length <= 11 && offset < 2048
+            d[0] = 1_u8 | (((length &- 4) << 2).to_u8!) | (((offset >> 8) << 5).to_u8!)
+            d[1] = offset.to_u8!
+            return d + 2
+          end
           rem = length
           while rem >= 68
             d = emit_copy_2_ptr(d, offset, 64)
-            rem -= 64
+            rem &-= 64
           end
           if rem > 64
             d = emit_copy_2_ptr(d, offset, 60)
-            rem -= 60
+            rem &-= 60
           end
           if rem >= 4 && rem <= 11 && offset < 2048
-            d[0] = 1_u8 | (((rem - 4) << 2).to_u8) | (((offset >> 8) << 5).to_u8)
-            d[1] = (offset & 0xFF).to_u8
+            d[0] = 1_u8 | (((rem &- 4) << 2).to_u8!) | (((offset >> 8) << 5).to_u8!)
+            d[1] = offset.to_u8!
             d + 2
           else
             emit_copy_2_ptr(d, offset, rem)
@@ -478,9 +593,9 @@ module Querious
 
         @[AlwaysInline]
         private def emit_copy_2_ptr(d : Pointer(UInt8), offset : Int32, length : Int32) : Pointer(UInt8)
-          d[0] = 2_u8 | (((length - 1) << 2).to_u8)
-          d[1] = (offset & 0xFF).to_u8
-          d[2] = ((offset >> 8) & 0xFF).to_u8
+          d[0] = 2_u8 | (((length &- 1) << 2).to_u8!)
+          d[1] = offset.to_u8!
+          d[2] = (offset >> 8).to_u8!
           d + 3
         end
 

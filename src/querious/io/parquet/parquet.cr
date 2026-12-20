@@ -1302,6 +1302,119 @@ module Querious
           end
         end
 
+        # Fast zero-copy path for non-nullable, non-null contiguous columns:
+        # returns `{raw_plain_bytes, stats}` without copying into a staging `IO::Memory`,
+        # or `nil` when the column requires serialization (nullable, strings, small ints, etc.).
+        def encode_column_zero_copy?(col : Columnar::ColumnArray) : {Bytes, ColumnStatistics}?
+          return nil if col.null_count != 0
+          {% unless flag?(:big_endian) %}
+            case col
+            when Columnar::Int32Array
+              len = col.length
+              raw = len > 0 ? Bytes.new(col.values_ptr.as(Pointer(UInt8)), len * sizeof(Int32)) : Bytes.empty
+              {raw, compute_prim_stats(col, Int32)}
+            when Columnar::Int64Array
+              len = col.length
+              raw = len > 0 ? Bytes.new(col.values_ptr.as(Pointer(UInt8)), len * sizeof(Int64)) : Bytes.empty
+              {raw, compute_prim_stats(col, Int64)}
+            when Columnar::Float32Array
+              len = col.length
+              raw = len > 0 ? Bytes.new(col.values_ptr.as(Pointer(UInt8)), len * sizeof(Float32)) : Bytes.empty
+              {raw, compute_prim_stats(col, Float32)}
+            when Columnar::Float64Array
+              len = col.length
+              raw = len > 0 ? Bytes.new(col.values_ptr.as(Pointer(UInt8)), len * sizeof(Float64)) : Bytes.empty
+              {raw, compute_prim_stats(col, Float64)}
+            when Columnar::BooleanArray
+              return nil unless col.values.bit_offset == 0
+              len = col.length
+              byte_len = Columnar::ValidityBitmap.bytes_for_bits(len)
+              raw = byte_len > 0 ? Bytes.new(col.values.buffer.data_ptr, byte_len) : Bytes.empty
+              stats = if len == 0
+                        ColumnStatistics.new(nil, nil, 0_i64)
+                      else
+                        tc = col.true_count
+                        ColumnStatistics.new(Bytes[tc == len ? 1_u8 : 0_u8], Bytes[tc > 0 ? 1_u8 : 0_u8], 0_i64)
+                      end
+              {raw, stats}
+            else
+              nil
+            end
+          {% else %}
+            nil
+          {% end %}
+        end
+
+        def compute_prim_stats(
+          col : Columnar::PrimitiveArray(T),
+          type : T.class,
+        ) : ColumnStatistics forall T
+          len = col.length
+          return ColumnStatistics.new(nil, nil, 0_i64) if len == 0
+          ptr = col.values_ptr
+          {% if T == Float32 || T == Float64 %}
+            # Find first non-NaN element, then scan with 4x unroll (IEEE-754 compares with NaN are always false).
+            i = 0
+            while i < len && ptr[i].nan?
+              i += 1
+            end
+            return ColumnStatistics.new(nil, nil, 0_i64) if i >= len
+            v0 = ptr[i]
+            min0 = v0; min1 = v0; min2 = v0; min3 = v0
+            max0 = v0; max1 = v0; max2 = v0; max3 = v0
+            i += 1
+            limit = len - 3
+            while i < limit
+              a = ptr[i]; b = ptr[i + 1]; c = ptr[i + 2]; d = ptr[i + 3]
+              min0 = a if a < min0; max0 = a if a > max0
+              min1 = b if b < min1; max1 = b if b > max1
+              min2 = c if c < min2; max2 = c if c > max2
+              min3 = d if d < min3; max3 = d if d > max3
+              i += 4
+            end
+            min_v = min0 < min1 ? min0 : min1
+            min23 = min2 < min3 ? min2 : min3
+            min_v = min23 if min23 < min_v
+            max_v = max0 > max1 ? max0 : max1
+            max23 = max2 > max3 ? max2 : max3
+            max_v = max23 if max23 > max_v
+            while i < len
+              v = ptr[i]
+              min_v = v if v < min_v
+              max_v = v if v > max_v
+              i += 1
+            end
+            ColumnStatistics.new(encode_scalar_bytes(min_v), encode_scalar_bytes(max_v), 0_i64)
+          {% else %}
+            v0 = ptr[0]
+            min0 = v0; min1 = v0; min2 = v0; min3 = v0
+            max0 = v0; max1 = v0; max2 = v0; max3 = v0
+            i = 1
+            limit = len - 3
+            while i < limit
+              a = ptr[i]; b = ptr[i + 1]; c = ptr[i + 2]; d = ptr[i + 3]
+              min0 = a if a < min0; max0 = a if a > max0
+              min1 = b if b < min1; max1 = b if b > max1
+              min2 = c if c < min2; max2 = c if c > max2
+              min3 = d if d < min3; max3 = d if d > max3
+              i += 4
+            end
+            min_v = min0 < min1 ? min0 : min1
+            min23 = min2 < min3 ? min2 : min3
+            min_v = min23 if min23 < min_v
+            max_v = max0 > max1 ? max0 : max1
+            max23 = max2 > max3 ? max2 : max3
+            max_v = max23 if max23 > max_v
+            while i < len
+              v = ptr[i]
+              min_v = v if v < min_v
+              max_v = v if v > max_v
+              i += 1
+            end
+            ColumnStatistics.new(encode_scalar_bytes(min_v), encode_scalar_bytes(max_v), 0_i64)
+          {% end %}
+        end
+
         private def encode_prim_stats(
           col : Columnar::PrimitiveArray(T),
           type : T.class,
@@ -1315,42 +1428,7 @@ module Querious
               return ColumnStatistics.new(nil, nil, 0_i64)
             end
             io.write(Bytes.new(ptr.as(Pointer(UInt8)), len * sizeof(T)))
-            has_val = false
-            min_v = T.zero
-            max_v = T.zero
-            {% if T == Float32 || T == Float64 %}
-              len.times do |i|
-                v = ptr[i]
-                next if v.nan?
-                if !has_val
-                  min_v = v
-                  max_v = v
-                  has_val = true
-                else
-                  min_v = v if v < min_v
-                  max_v = v if v > max_v
-                end
-              end
-            {% else %}
-              has_val = true
-              min_v = ptr[0]
-              max_v = ptr[0]
-              i = 1
-              while i < len
-                v = ptr[i]
-                if v < min_v
-                  min_v = v
-                elsif v > max_v
-                  max_v = v
-                end
-                i += 1
-              end
-            {% end %}
-            return ColumnStatistics.new(
-              has_val ? encode_scalar_bytes(min_v) : nil,
-              has_val ? encode_scalar_bytes(max_v) : nil,
-              0_i64
-            )
+            return compute_prim_stats(col, type)
           end
 
           has_val = false
@@ -1517,9 +1595,9 @@ module Querious
         end
 
         private def encode_scalar_bytes(v : T) : Bytes forall T
-          io = IO::Memory.new(sizeof(T))
-          io.write_bytes(v, IO::ByteFormat::LittleEndian)
-          io.to_slice
+          b = Bytes.new(sizeof(T))
+          IO::ByteFormat::LittleEndian.encode(v, b)
+          b
         end
 
         private def copy_bytes(src : Bytes) : Bytes
@@ -1531,14 +1609,26 @@ module Querious
         @[AlwaysInline]
         private def compare_raw_bytes(p1 : Pointer(UInt8), l1 : Int32, p2 : Pointer(UInt8), l2 : Int32) : Int32
           min_len = l1 < l2 ? l1 : l2
-          if min_len > 0
-            b1 = p1[0]
-            b2 = p2[0]
-            return b1.to_i32 - b2.to_i32 if b1 != b2
-            if min_len > 1
-              c = Columnar::AlignedLibC.memcmp((p1 + 1).as(Void*), (p2 + 1).as(Void*), (min_len - 1).to_u64)
-              return c if c != 0
+          i = 0
+          {% unless flag?(:big_endian) %}
+            while i + 8 <= min_len
+              w1 = 0_u64
+              w2 = 0_u64
+              Intrinsics.memcpy(pointerof(w1).as(Void*), (p1 + i).as(Void*), 8_u64, false)
+              Intrinsics.memcpy(pointerof(w2).as(Void*), (p2 + i).as(Void*), 8_u64, false)
+              if w1 != w2
+                b1 = Intrinsics.bswap64(w1)
+                b2 = Intrinsics.bswap64(w2)
+                return b1 < b2 ? -1 : 1
+              end
+              i += 8
             end
+          {% end %}
+          while i < min_len
+            c1 = p1[i]
+            c2 = p2[i]
+            return c1.to_i32 - c2.to_i32 if c1 != c2
+            i += 1
           end
           l1 <=> l2
         end
@@ -2144,20 +2234,41 @@ module Querious
       # Spec-compliant Apache Parquet 1.0/2.0 streaming writer with optional Split-Block Bloom Filters.
       class Writer
         private class Scratch
+          MAX_POOLED_SCRATCH = 16
+          MAX_RETAINED_BYTES = 4 * 1024 * 1024
+          @@pool_mutex = Mutex.new
+          @@pool = [] of Scratch
+
           property page_io : IO::Memory
-          property values_io : IO::Memory
           property header_io : IO::Memory
           property comp_buf : Bytes
-          property snappy_ht : Slice(Int32)?
+          property snappy_ht : Slice(UInt16)?
           property zstd_cctx : LibParquetZstd::CCtx?
+          @values_io : IO::Memory?
+
+          def self.acquire(use_zstd : Bool) : Scratch
+            s = @@pool_mutex.synchronize { @@pool.pop? }
+            if s
+              if use_zstd && s.zstd_cctx.nil?
+                s.zstd_cctx = ZstdCodec.acquire_cctx
+              end
+              s
+            else
+              new(use_zstd)
+            end
+          end
 
           def initialize(use_zstd : Bool)
             @page_io = IO::Memory.new(65_536)
-            @values_io = IO::Memory.new(65_536)
+            @values_io = nil
             @header_io = IO::Memory.new(128)
             @comp_buf = Bytes.empty
             @snappy_ht = nil
             @zstd_cctx = use_zstd ? ZstdCodec.acquire_cctx : nil
+          end
+
+          def values_io : IO::Memory
+            @values_io ||= IO::Memory.new(65_536)
           end
 
           def compress(raw : Bytes, codec : Compression) : Bytes
@@ -2169,7 +2280,7 @@ module Querious
               if @comp_buf.size < bound
                 @comp_buf = Bytes.new(Math.max(bound, @comp_buf.size * 2))
               end
-              ht = @snappy_ht ||= Slice(Int32).new(SnappyCodec::HASH_SIZE, -1)
+              ht = @snappy_ht ||= Slice(UInt16).new(SnappyCodec::HASH_SIZE, 0_u16)
               written = SnappyCodec.compress_into(raw, @comp_buf.to_unsafe, ht)
               @comp_buf[0, written]
             when .gzip?
@@ -2190,9 +2301,34 @@ module Querious
           end
 
           def close : Nil
-            if cctx = @zstd_cctx
-              @zstd_cctx = nil
-              ZstdCodec.release_cctx(cctx)
+            if @page_io.bytesize > MAX_RETAINED_BYTES
+              @page_io = IO::Memory.new(65_536)
+            else
+              @page_io.clear
+            end
+            if vio = @values_io
+              if vio.bytesize > MAX_RETAINED_BYTES
+                @values_io = nil
+              else
+                vio.clear
+              end
+            end
+            @header_io.clear
+            @comp_buf = Bytes.empty if @comp_buf.size > MAX_RETAINED_BYTES
+
+            kept = @@pool_mutex.synchronize do
+              if @@pool.size < MAX_POOLED_SCRATCH
+                @@pool << self
+                true
+              else
+                false
+              end
+            end
+            unless kept
+              if cctx = @zstd_cctx
+                @zstd_cctx = nil
+                ZstdCodec.release_cctx(cctx)
+              end
             end
           end
         end
@@ -2215,7 +2351,7 @@ module Querious
           total_rows = 0_i64
           buffered = [] of Columnar::RecordBatch
           buffered_rows = 0
-          scratch = Scratch.new(options.compression.zstd?)
+          scratch = Scratch.acquire(options.compression.zstd?)
 
           begin
             stream.each_batch do |batch|
@@ -2270,7 +2406,7 @@ module Querious
           total_rows = 0_i64
           buffered = [] of Columnar::RecordBatch
           buffered_rows = 0
-          scratch = Scratch.new(options.compression.zstd?)
+          scratch = Scratch.acquire(options.compression.zstd?)
 
           begin
             batches.each do |batch|
@@ -2365,16 +2501,22 @@ module Querious
               end
 
               # Fast single-buffer path for DataPage V1 without dictionary encoding:
-              # write definition levels + PLAIN values directly into scratch.page_io (zero extra copy!).
+              # zero-copy for non-nullable contiguous primitives/booleans; otherwise
+              # write definition levels + PLAIN values directly into scratch.page_io.
               if dict_res.nil? && options.data_page_version != 2
                 page_offset = io.pos.to_i64
-                raw_page = scratch.page_io
-                raw_page.clear
-                if field.nullable?
-                  RleDefLevels.encode(col, raw_page)
+                zc = field.nullable? ? nil : PlainCodec.encode_column_zero_copy?(col)
+                if zc
+                  uncompressed_bytes, stats = zc
+                else
+                  raw_page = scratch.page_io
+                  raw_page.clear
+                  if field.nullable?
+                    RleDefLevels.encode(col, raw_page)
+                  end
+                  stats = PlainCodec.encode_column(col, raw_page)
+                  uncompressed_bytes = raw_page.to_slice
                 end
-                stats = PlainCodec.encode_column(col, raw_page)
-                uncompressed_bytes = raw_page.to_slice
                 compressed_bytes = scratch.compress(uncompressed_bytes, options.compression)
 
                 header = PageHeader.new(
