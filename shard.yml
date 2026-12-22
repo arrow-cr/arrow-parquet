@@ -1,20 +1,26 @@
-name: querious-parquet
+name: arrow-parquet
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal Apache Parquet reader/writer (Thrift Compact Protocol, RLE, PLAIN, GZIP,
-  row-group statistics pruning, and projection pushdown) for Querious.
+  Pure-Crystal Apache Parquet 1.0/2.0 columnar file reader and writer (Thrift
+  Compact Protocol, PLAIN & Dictionary encoding, DataPage V1/V2, RLE definition
+  levels, Uncompressed/Snappy/Gzip/Zstd codecs, Split-Block Bloom Filters,
+  row-group min/max & Bloom pruning, and ObjectStore range reads) under
+  `Arrow::Parquet`.
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+  arrow-select:
+    github: arrow-cr/arrow-select
+    branch: main
+  object-store:
+    github: object-store-cr/object-store
+    branch: main
 
 crystal: '>= 1.22.0'
 license: MIT
-
-dependencies:
-  querious-engine:
-    github: querious-cr/engine
-    branch: main
-  querious-bloom:
-    github: querious-cr/bloom
-    branch: main
