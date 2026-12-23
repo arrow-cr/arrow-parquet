@@ -66,6 +66,8 @@ describe Arrow::Parquet::Format do
       )
       out = format.read_all(io, read_opts)
       begin
+        metrics.files_total.should eq(1_i64)
+        metrics.files_pruned.should eq(0_i64)
         metrics.files_read.should eq(1_i64)
         metrics.row_groups_pruned.should eq(1_i64)
         metrics.row_groups_read.should eq(2_i64)
@@ -128,6 +130,16 @@ describe Arrow::Parquet::Format do
       empty_stream = format.open_stream(io2, Arrow::File::ReadOptions.new(limit: 0_i64, pool: pool))
       empty_stream.collect_batches.should be_empty
       empty_stream.close
+
+      af_metrics = Arrow::Stats::ReadMetrics.new
+      af_batches = format.read_all(
+        io2,
+        Arrow::File::ReadOptions.new(predicates: [Arrow::Predicate.always_false], pool: pool, metrics: af_metrics),
+      )
+      af_batches.should be_empty
+      af_metrics.files_total.should eq(1_i64)
+      af_metrics.files_pruned.should eq(1_i64)
+      af_metrics.files_read.should eq(0_i64)
 
       token = Arrow::CancellationToken.new
       token.cancel("cancelled by test")

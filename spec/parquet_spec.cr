@@ -958,6 +958,135 @@ describe Arrow::Parquet do
         end
       end
     end
+
+    it "roundtrips multi-word nullable PLAIN/Dictionary columns, high-cardinality fallback, float NaN pruning soundness, and Reader.read_all limits" do
+      with_checked_pool do |pool|
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("i8", Arrow::DataType.int8, nullable: true),
+          Arrow::Field.new("i16", Arrow::DataType.int16, nullable: true),
+          Arrow::Field.new("u8", Arrow::DataType.uint8, nullable: true),
+          Arrow::Field.new("u16", Arrow::DataType.uint16, nullable: true),
+          Arrow::Field.new("f64", Arrow::DataType.float64, nullable: true),
+          Arrow::Field.new("hi_card", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("tag", Arrow::DataType.utf8_view, nullable: true),
+        ])
+
+        # 600 rows spans > 9 64-bit validity words: all-valid word, all-null word, mixed words, trailing word
+        n = 600
+        is_null = ->(i : Int32) { (i >= 64 && i < 128) || (i >= 192 && i % 5 == 0) }
+        i8_vals = Array(Int8?).new(n) { |i| is_null.call(i) ? nil : ((i % 7) - 3).to_i8 }
+        i16_vals = Array(Int16?).new(n) { |i| is_null.call(i) ? nil : ((i % 9) * 100 - 400).to_i16 }
+        u8_vals = Array(UInt8?).new(n) { |i| is_null.call(i) ? nil : (i % 5).to_u8 }
+        u16_vals = Array(UInt16?).new(n) { |i| is_null.call(i) ? nil : ((i % 6) * 1000).to_u16 }
+        f64_vals = Array(Float64?).new(n) do |i|
+          if is_null.call(i)
+            nil
+          elsif i == 10
+            Float64::NAN
+          elsif i == 11
+            -0.0_f64
+          else
+            5.0_f64
+          end
+        end
+        hi_vals = Array(Int64).new(n) { |i| i.to_i64 } # 100% unique, > ABORT_MIN_SEEN -> PLAIN fallback
+        tag_vals = Array(String?).new(n) do |i|
+          if is_null.call(i)
+            nil
+          elsif i % 2 == 0
+            "short"
+          else
+            "out-of-line-dictionary-entry-#{i % 4}"
+          end
+        end
+
+        batch = Arrow::RecordBatch.new(schema, [
+          Arrow::Int8Array.from_nullable(i8_vals, pool: pool).as(Arrow::ColumnArray),
+          Arrow::Int16Array.from_nullable(i16_vals, pool: pool).as(Arrow::ColumnArray),
+          Arrow::UInt8Array.from_nullable(u8_vals, pool: pool).as(Arrow::ColumnArray),
+          Arrow::UInt16Array.from_nullable(u16_vals, pool: pool).as(Arrow::ColumnArray),
+          Arrow::Float64Array.from_nullable(f64_vals, pool: pool).as(Arrow::ColumnArray),
+          Arrow::Int64Array.from_values(hi_vals, pool: pool).as(Arrow::ColumnArray),
+          Arrow::Utf8ViewArray.from_nullable(tag_vals, pool: pool).as(Arrow::ColumnArray),
+        ])
+
+        io = IO::Memory.new
+        begin
+          opts = PQ::WriterOptions.new(
+            compression: PQ::Compression::Zstd,
+            row_group_size: n,
+            use_dictionary: true,
+          )
+          PQ::Writer.write_batches([batch], schema, io, pool, opts).should eq(n.to_i64)
+        ensure
+          batch.release
+        end
+
+        raw = io.to_slice
+        meta = PQ::Reader.read_metadata_from_bytes(raw)
+        rg0 = meta.row_groups[0]
+        # Low-cardinality columns use dictionary pages; high-cardinality Int64 falls back to PLAIN
+        rg0.columns[0].dictionary_page_offset.should_not be_nil
+        rg0.columns[4].dictionary_page_offset.should_not be_nil
+        rg0.columns[5].dictionary_page_offset.should be_nil
+        rg0.columns[6].dictionary_page_offset.should_not be_nil
+
+        # Sound NaN handling on constant float column (f64 has NaN + -0.0/5.0; test constant 5.0 separately too):
+        # f64 min=-0.0, max=5.0 -> > 10.0 prunes, < -1.0 prunes
+        PQ::RowGroupPruner.can_prune?(rg0, schema, [PQ::RowGroupPredicate.gt("f64", 10.0)]).should be_true
+        PQ::RowGroupPruner.can_prune?(rg0, schema, [PQ::RowGroupPredicate.lt("f64", -1.0)]).should be_true
+
+        # Constant float column with hidden NaN must NOT prune `!=` or `NOT IN`
+        const_schema = Arrow::Schema.new([Arrow::Field.new("x", Arrow::DataType.float64, nullable: false)])
+        const_batch = Arrow::RecordBatch.new(const_schema, [
+          Arrow::Float64Array.from_values([5.0, Float64::NAN, 5.0], pool: pool).as(Arrow::ColumnArray),
+        ])
+        const_io = IO::Memory.new
+        begin
+          PQ::Writer.write_batches([const_batch], const_schema, const_io, pool)
+        ensure
+          const_batch.release
+        end
+        const_meta = PQ::Reader.read_metadata_from_bytes(const_io.to_slice)
+        PQ::RowGroupPruner.can_prune?(const_meta.row_groups[0], const_schema, [PQ::RowGroupPredicate.neq("x", 5.0)]).should be_false
+        PQ::RowGroupPruner.can_prune?(const_meta.row_groups[0], const_schema, [PQ::RowGroupPredicate.not_in_list("x", [5.0] of PQ::PredicateValue)]).should be_false
+        PQ::RowGroupPruner.can_prune?(const_meta.row_groups[0], const_schema, [PQ::RowGroupPredicate.eq("x", 5.0).not]).should be_false
+        PQ::RowGroupPruner.can_prune?(const_meta.row_groups[0], const_schema, [PQ::RowGroupPredicate.gt("x", 10.0)]).should be_true
+
+        # Full roundtrip check
+        out = PQ::Reader.read_all(IO::Memory.new(raw, writable: false), pool: pool)
+        begin
+          out.size.should eq(1)
+          b = out[0]
+          b["i8"].as(Arrow::Int8Array).to_a.should eq(i8_vals)
+          b["i16"].as(Arrow::Int16Array).to_a.should eq(i16_vals)
+          b["u8"].as(Arrow::UInt8Array).to_a.should eq(u8_vals)
+          b["u16"].as(Arrow::UInt16Array).to_a.should eq(u16_vals)
+          b["hi_card"].as(Arrow::Int64Array).to_a.should eq(hi_vals)
+          b["tag"].as(Arrow::Utf8ViewArray).to_a.should eq(tag_vals)
+          got_f64 = b["f64"].as(Arrow::Float64Array)
+          got_f64.raw_value(10).nan?.should be_true
+          got_f64.raw_value(11).unsafe_as(UInt64).should eq((-0.0_f64).unsafe_as(UInt64))
+          got_f64.raw_value(0).should eq(5.0_f64)
+          got_f64.null?(64).should be_true
+        ensure
+          out.each(&.release)
+        end
+
+        # Reader.read_all(io, limit: ...) including limit: 0 and partial limit
+        PQ::Reader.read_all(IO::Memory.new(raw, writable: false), pool: pool, limit: 0_i64).should be_empty
+        lim_metrics = PQ::ReadMetrics.new
+        limited = PQ::Reader.read_all(IO::Memory.new(raw, writable: false), pool: pool, limit: 25_i64, metrics: lim_metrics)
+        begin
+          limited.size.should eq(1)
+          limited[0].row_count.should eq(25)
+          lim_metrics.rows_read.should eq(25_i64)
+          lim_metrics.row_groups_read.should eq(1_i64)
+        ensure
+          limited.each(&.release)
+        end
+      end
+    end
   end
 end
 

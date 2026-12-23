@@ -4,8 +4,9 @@ require "./parquet"
 module Arrow
   module Parquet
     # Streaming `Arrow::BatchStream` that lazily reads surviving Parquet row
-    # groups one at a time, honoring projection, predicates, limit,
-    # cancellation, and read metrics.
+    # groups one at a time, honoring projection, predicates, cancellation,
+    # and read metrics. Wrap in `Arrow::File::LimitedBatchStream` to apply
+    # row limits and post-slice row accounting.
     class RowGroupBatchStream
       include Arrow::BatchStream
 
@@ -16,14 +17,13 @@ module Arrow
       @full_schema : Arrow::Schema
       @projection : Array(Int32)?
       @predicates : Array(RowGroupPredicate)
-      @limit : Int64?
       @pool : Arrow::MemoryPool
       @cancellation : Arrow::CancellationToken?
       @metrics : ReadMetrics?
       @bloom_cache : BloomFilterCache?
       @cache_key : String
+      @record_rows : Bool
       @rg_idx : Int32 = 0
-      @emitted : Int64 = 0_i64
       @scratch : Reader::Scratch? = nil
       @closed : Bool = false
 
@@ -33,12 +33,12 @@ module Arrow
         @full_schema : Arrow::Schema,
         @projection : Array(Int32)? = nil,
         @predicates : Array(RowGroupPredicate) = [] of RowGroupPredicate,
-        @limit : Int64? = nil,
         @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         @cancellation : Arrow::CancellationToken? = nil,
         @metrics : ReadMetrics? = nil,
         @bloom_cache : BloomFilterCache? = nil,
         @cache_key : String = "",
+        @record_rows : Bool = true,
       )
         @schema = if proj = @projection
                     @full_schema.project(proj)
@@ -50,9 +50,6 @@ module Arrow
 
       def next_batch : Arrow::RecordBatch?
         return nil if @closed
-        if lim = @limit
-          return nil if @emitted >= lim
-        end
 
         sc = @scratch || (@scratch = Reader::Scratch.acquire)
         rgs = @meta.row_groups
@@ -80,18 +77,9 @@ module Arrow
           end
 
           batch = Reader.read_row_group(@io, @meta, idx, @projection, @pool, sc, @full_schema)
-          if lim = @limit
-            rem = (lim - @emitted).to_i32
-            if batch.row_count > rem
-              sliced = batch.slice(0, rem)
-              batch.release
-              batch = sliced
-            end
-          end
-          @emitted += batch.row_count.to_i64
           @metrics.try do |m|
             m.record_row_group_read
-            m.record_rows_read(batch.row_count)
+            m.record_rows_read(batch.row_count) if @record_rows
           end
           return batch
         end
@@ -139,35 +127,27 @@ module Arrow
         options.cancellation.try(&.check!)
         meta = Reader.read_metadata(io)
         full_schema = meta.to_arrow_schema
-        out_schema = if proj = options.projection
-                       full_schema.project(proj)
-                     else
-                       full_schema
-                     end
-        if (lim = options.limit) && lim <= 0_i64
-          return Arrow::EmptyBatchStream.new(out_schema)
+        if early = preflight_stream(full_schema, options)
+          return early
         end
-        options.metrics.try(&.record_file_read)
-        RowGroupBatchStream.new(
+        options.metrics.try(&.record_files_read)
+        raw = RowGroupBatchStream.new(
           io: io,
           meta: meta,
           full_schema: full_schema,
           projection: options.projection,
           predicates: options.predicates,
-          limit: options.limit,
           pool: options.pool,
           cancellation: options.cancellation,
           metrics: options.metrics,
+          record_rows: false,
         )
-      end
-
-      def read_all(io : IO, options : Arrow::File::ReadOptions = Arrow::File::ReadOptions.new) : Array(Arrow::RecordBatch)
-        stream = open_stream(io, options)
-        begin
-          stream.collect_batches
-        ensure
-          stream.close
-        end
+        Arrow::File::LimitedBatchStream.new(
+          raw,
+          limit: options.limit,
+          cancellation: options.cancellation,
+          metrics: options.metrics,
+        )
       end
 
       def write_batches(io : IO, schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : Nil

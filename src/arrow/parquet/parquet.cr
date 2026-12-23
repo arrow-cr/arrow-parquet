@@ -5,8 +5,8 @@ require "arrow-array"
 require "arrow-select"
 require "arrow-predicate"
 require "arrow-stats"
+require "arrow-file"
 require "object-store"
-require "./sbbf"
 require "./metadata"
 require "./codecs"
 
@@ -364,60 +364,6 @@ module Arrow
         {res, i}
       end
 
-      # Decodes arbitrary bit-width RLE/Bit-Packed hybrid dictionary indices
-      # (`PLAIN_DICTIONARY` / `RLE_DICTIONARY` payload after the 1-byte bit_width).
-      def decode_rle_hybrid_indices(io : IO, bit_width : Int32, count : Int32) : Array(UInt32)
-        result = Array(UInt32).new(count)
-        return result if count <= 0
-        if bit_width == 0
-          count.times { result << 0_u32 }
-          return result
-        end
-
-        byte_width = (bit_width + 7) // 8
-        mask = bit_width == 32 ? 0xFFFF_FFFF_u64 : ((1_u64 << bit_width) - 1_u64)
-
-        while result.size < count
-          header = read_uvarint(io)
-          if (header & 1_u64) == 0_u64
-            # RLE run
-            run_len = (header >> 1).to_i32
-            val = 0_u32
-            byte_width.times do |k|
-              b = io.read_byte || 0_u8
-              val |= (b.to_u32 << (k * 8))
-            end
-            take = Math.min(run_len, count - result.size)
-            take.times { result << val }
-          else
-            # Bit-packed run: (header >> 1) groups of 8 values
-            groups = (header >> 1).to_i32
-            num_bytes = groups * bit_width
-            buf = Bytes.new(num_bytes)
-            io.read_fully(buf) if num_bytes > 0
-            bit_pos = 0
-            total_vals = groups * 8
-            total_vals.times do
-              break if result.size >= count
-              val = 0_u64
-              bits_read = 0
-              while bits_read < bit_width
-                byte_idx = bit_pos >> 3
-                bit_off = bit_pos & 7
-                avail = Math.min(8 - bit_off, bit_width - bits_read)
-                chunk = ((buf[byte_idx].to_u64 >> bit_off) & ((1_u64 << avail) - 1_u64))
-                val |= (chunk << bits_read)
-                bit_pos += avail
-                bits_read += avail
-              end
-              result << (val & mask).to_u32
-            end
-          end
-        end
-
-        result
-      end
-
       # Pointer-based RLE/Bit-Packed hybrid dictionary index decoder writing directly
       # into `out_ptr` (capacity >= `count`), avoiding per-run `Bytes` and `IO::Memory` allocations.
       def decode_rle_hybrid_indices_bytes(
@@ -708,37 +654,6 @@ module Arrow
 
         io.write(Bytes.new(ob_ptr, ob_pos)) if ob_pos > 0
       end
-
-      private def write_rle_run(io : IO, count : Int32, value : UInt8) : Nil
-        write_uvarint(io, (count.to_u64 << 1))
-        io.write_byte(value)
-      end
-
-      private def write_uvarint(io : IO, v : UInt64) : Nil
-        n = v
-        loop do
-          b = (n & 0x7F_u64).to_u8
-          n >>= 7
-          if n != 0_u64
-            io.write_byte(b | 0x80_u8)
-          else
-            io.write_byte(b)
-            break
-          end
-        end
-      end
-
-      private def read_uvarint(io : IO) : UInt64
-        res = 0_u64
-        shift = 0
-        loop do
-          b = io.read_byte || raise Error.new("Unexpected EOF in RLE varint")
-          res |= ((b & 0x7F_u8).to_u64 << shift)
-          break if (b & 0x80_u8) == 0_u8
-          shift += 7
-        end
-        res
-      end
     end
 
     # PLAIN encoding/decoding + column min/max statistics computation.
@@ -879,9 +794,9 @@ module Arrow
                 min_ptr = src; min_len = slen
                 max_ptr = src; max_len = slen
                 has_val = true
-              elsif compare_raw_bytes(src, slen, min_ptr, min_len) < 0
+              elsif Arrow::BytesUtil.compare_raw_bytes(src, slen, min_ptr, min_len) < 0
                 min_ptr = src; min_len = slen
-              elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
+              elsif Arrow::BytesUtil.compare_raw_bytes(src, slen, max_ptr, max_len) > 0
                 max_ptr = src; max_len = slen
               end
             end
@@ -924,9 +839,9 @@ module Arrow
                 min_ptr = src; min_len = slen
                 max_ptr = src; max_len = slen
                 has_val = true
-              elsif compare_raw_bytes(src, slen, min_ptr, min_len) < 0
+              elsif Arrow::BytesUtil.compare_raw_bytes(src, slen, min_ptr, min_len) < 0
                 min_ptr = src; min_len = slen
-              elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
+              elsif Arrow::BytesUtil.compare_raw_bytes(src, slen, max_ptr, max_len) > 0
                 max_ptr = src; max_len = slen
               end
             end
@@ -1105,49 +1020,13 @@ module Arrow
           non_null = num_values - validity.null_count
           needed_bytes = non_null * elem_size
           raise IO::EOFError.new if needed_bytes > data.size
-          buf = Arrow::AlignedBuffer.allocate(num_values * elem_size, pool: pool, zero: true)
-          dst = buf.as_ptr(T)
-          src = data.to_unsafe
-          pos = 0
+          buf = Arrow::AlignedBuffer.allocate(num_values * elem_size, pool: pool, zero: false)
           begin
-            if validity.bit_offset == 0
-              words = validity.buffer.as_ptr(UInt64)
-              full_words = num_values >> 6
-              full_words.times do |w_idx|
-                w = words[w_idx]
-                base = w_idx << 6
-                if w == 0xFFFF_FFFF_FFFF_FFFF_u64
-                  chunk_bytes = 64 * elem_size
-                  Arrow::AlignedLibC.memcpy((dst + base).as(Void*), (src + pos).as(Void*), chunk_bytes.to_u64)
-                  pos += chunk_bytes
-                else
-                  while w != 0_u64
-                    tz = w.trailing_zeros_count
-                    Intrinsics.memcpy((dst + base + tz).as(Void*), (src + pos).as(Void*), elem_size.to_u64, false)
-                    pos += elem_size
-                    w &= w - 1_u64
-                  end
-                end
-              end
-              rem_start = full_words << 6
-              if rem_start < num_values
-                rem_bits = num_values - rem_start
-                w = words[full_words] & ((1_u64 << rem_bits) - 1_u64)
-                while w != 0_u64
-                  tz = w.trailing_zeros_count
-                  Intrinsics.memcpy((dst + rem_start + tz).as(Void*), (src + pos).as(Void*), elem_size.to_u64, false)
-                  pos += elem_size
-                  w &= w - 1_u64
-                end
-              end
-            else
-              num_values.times do |i|
-                next if validity.null?(i)
-                Intrinsics.memcpy((dst + i).as(Void*), (src + pos).as(Void*), elem_size.to_u64, false)
-                pos += elem_size
-              end
+            if needed_bytes > 0
+              Arrow::AlignedLibC.memcpy(buf.data_ptr.as(Void*), data.to_unsafe.as(Void*), needed_bytes.to_u64)
             end
-            {Arrow::PrimitiveArray(T).new(buf, num_values, validity, dt), pos}
+            validity.scatter_dense_in_place(buf.as_ptr(T), num_values, non_null)
+            {Arrow::PrimitiveArray(T).new(buf, num_values, validity, dt), needed_bytes}
           rescue ex
             buf.release
             raise ex
@@ -1227,33 +1106,6 @@ module Arrow
         end
       end
 
-      @[AlwaysInline]
-      private def write_inline_view(dst_view : Pointer(Arrow::StringView), s_ptr : Pointer(UInt8), slen : Int32) : Nil
-        # Zero the 16-byte StringView slot in two 64-bit stores, write length, then copy payload.
-        u64p = dst_view.as(Pointer(UInt64))
-        u64p[0] = slen.to_u32.to_u64
-        u64p[1] = 0_u64
-        dst = dst_view.as(Pointer(UInt8)) + 4
-        if slen >= 8
-          Intrinsics.memcpy(dst.as(Void*), s_ptr.as(Void*), 8_u64, false)
-          Intrinsics.memcpy((dst + slen - 4).as(Void*), (s_ptr + slen - 4).as(Void*), 4_u64, false)
-        elsif slen >= 4
-          Intrinsics.memcpy(dst.as(Void*), s_ptr.as(Void*), 4_u64, false)
-          Intrinsics.memcpy((dst + slen - 4).as(Void*), (s_ptr + slen - 4).as(Void*), 4_u64, false)
-        elsif slen > 0
-          dst[0] = s_ptr[0]
-          dst[1] = s_ptr[1] if slen >= 2
-          dst[2] = s_ptr[2] if slen == 3
-        end
-      end
-
-      @[AlwaysInline]
-      private def write_outline_view(dst_view : Pointer(Arrow::StringView), s_ptr : Pointer(UInt8), slen : Int32, offset : Int32) : Nil
-        prefix = 0_u32
-        Intrinsics.memcpy(pointerof(prefix).as(Void*), s_ptr.as(Void*), 4_u64, false)
-        dst_view.value = Arrow::StringView.new(slen, prefix, 0, offset)
-      end
-
       private def decode_utf8_view_bytes(
         data : Bytes,
         dt : Arrow::DataType,
@@ -1279,7 +1131,7 @@ module Arrow
               pos += 4
               raise IO::EOFError.new if slen < 0 || pos + slen > src_len
               if slen <= Arrow::StringView::INLINE_MAX_LEN
-                write_inline_view(views_ptr + i, src + pos, slen)
+                views_ptr[i] = Arrow::StringView.make_inline_unchecked(src + pos, slen)
               else
                 if out_buf.nil?
                   # Single bulk memcpy of remaining page bytes avoids per-string memcpy overhead!
@@ -1289,7 +1141,7 @@ module Arrow
                   out_buf = ob
                   outline_base = pos
                 end
-                write_outline_view(views_ptr + i, src + pos, slen, pos - outline_base)
+                views_ptr[i] = Arrow::StringView.make_outline_unchecked(src + pos, slen, 0, pos - outline_base)
               end
               pos += slen
               i += 1
@@ -1311,7 +1163,7 @@ module Arrow
                   pos += 4
                   raise IO::EOFError.new if slen < 0 || pos + slen > src_len
                   if slen <= Arrow::StringView::INLINE_MAX_LEN
-                    write_inline_view(views_ptr + base + k, src + pos, slen)
+                    views_ptr[base + k] = Arrow::StringView.make_inline_unchecked(src + pos, slen)
                   else
                     if out_buf.nil?
                       rem_len = src_len - pos
@@ -1320,7 +1172,7 @@ module Arrow
                       out_buf = ob
                       outline_base = pos
                     end
-                    write_outline_view(views_ptr + base + k, src + pos, slen, pos - outline_base)
+                    views_ptr[base + k] = Arrow::StringView.make_outline_unchecked(src + pos, slen, 0, pos - outline_base)
                   end
                   pos += slen
                   k += 1
@@ -1334,7 +1186,7 @@ module Arrow
                   pos += 4
                   raise IO::EOFError.new if slen < 0 || pos + slen > src_len
                   if slen <= Arrow::StringView::INLINE_MAX_LEN
-                    write_inline_view(views_ptr + base + tz, src + pos, slen)
+                    views_ptr[base + tz] = Arrow::StringView.make_inline_unchecked(src + pos, slen)
                   else
                     if out_buf.nil?
                       rem_len = src_len - pos
@@ -1343,7 +1195,7 @@ module Arrow
                       out_buf = ob
                       outline_base = pos
                     end
-                    write_outline_view(views_ptr + base + tz, src + pos, slen, pos - outline_base)
+                    views_ptr[base + tz] = Arrow::StringView.make_outline_unchecked(src + pos, slen, 0, pos - outline_base)
                   end
                   pos += slen
                   w &= w - 1_u64
@@ -1363,7 +1215,7 @@ module Arrow
                 pos += 4
                 raise IO::EOFError.new if slen < 0 || pos + slen > src_len
                 if slen <= Arrow::StringView::INLINE_MAX_LEN
-                  write_inline_view(views_ptr + rem_start + tz, src + pos, slen)
+                  views_ptr[rem_start + tz] = Arrow::StringView.make_inline_unchecked(src + pos, slen)
                 else
                   if out_buf.nil?
                     rem_len = src_len - pos
@@ -1372,7 +1224,7 @@ module Arrow
                     out_buf = ob
                     outline_base = pos
                   end
-                  write_outline_view(views_ptr + rem_start + tz, src + pos, slen, pos - outline_base)
+                  views_ptr[rem_start + tz] = Arrow::StringView.make_outline_unchecked(src + pos, slen, 0, pos - outline_base)
                 end
                 pos += slen
                 w &= w - 1_u64
@@ -1388,7 +1240,7 @@ module Arrow
                 pos += 4
                 raise IO::EOFError.new if slen < 0 || pos + slen > src_len
                 if slen <= Arrow::StringView::INLINE_MAX_LEN
-                  write_inline_view(views_ptr + i, src + pos, slen)
+                  views_ptr[i] = Arrow::StringView.make_inline_unchecked(src + pos, slen)
                 else
                   if out_buf.nil?
                     rem_len = src_len - pos
@@ -1397,7 +1249,7 @@ module Arrow
                     out_buf = ob
                     outline_base = pos
                   end
-                  write_outline_view(views_ptr + i, src + pos, slen, pos - outline_base)
+                  views_ptr[i] = Arrow::StringView.make_outline_unchecked(src + pos, slen, 0, pos - outline_base)
                 end
                 pos += slen
               end
@@ -1897,7 +1749,7 @@ module Arrow
         end
       end
 
-      private def encode_scalar_bytes(v : T) : Bytes forall T
+      def encode_scalar_bytes(v : T) : Bytes forall T
         b = Bytes.new(sizeof(T))
         IO::ByteFormat::LittleEndian.encode(v, b)
         b
@@ -1908,88 +1760,6 @@ module Arrow
         src.copy_to(copy)
         copy
       end
-
-      @[AlwaysInline]
-      private def compare_raw_bytes(p1 : Pointer(UInt8), l1 : Int32, p2 : Pointer(UInt8), l2 : Int32) : Int32
-        min_len = l1 < l2 ? l1 : l2
-        i = 0
-        {% unless flag?(:big_endian) %}
-          while i + 8 <= min_len
-            w1 = 0_u64
-            w2 = 0_u64
-            Intrinsics.memcpy(pointerof(w1).as(Void*), (p1 + i).as(Void*), 8_u64, false)
-            Intrinsics.memcpy(pointerof(w2).as(Void*), (p2 + i).as(Void*), 8_u64, false)
-            if w1 != w2
-              b1 = Intrinsics.bswap64(w1)
-              b2 = Intrinsics.bswap64(w2)
-              return b1 < b2 ? -1 : 1
-            end
-            i += 8
-          end
-        {% end %}
-        while i < min_len
-          c1 = p1[i]
-          c2 = p2[i]
-          return c1.to_i32 - c2.to_i32 if c1 != c2
-          i += 1
-        end
-        l1 <=> l2
-      end
-
-      private def compare_bytes(a : Bytes, b : Bytes) : Int32
-        compare_raw_bytes(a.to_unsafe, a.size, b.to_unsafe, b.size)
-      end
-    end
-
-    # Thread-safe in-memory cache of decoded Parquet `SplitBlockBloomFilter`s
-    # keyed by `{file_path, row_group_index, column_index}`.
-    class BloomFilterCache
-      private struct Entry
-        getter filter : SplitBlockBloomFilter?
-
-        def initialize(@filter : SplitBlockBloomFilter?)
-        end
-      end
-
-      @mutex = Sync::RWLock.new
-      @entries = Hash({String, Int32, Int32}, Entry).new
-      @hits = Atomic(Int64).new(0_i64)
-      @misses = Atomic(Int64).new(0_i64)
-
-      def hits : Int64
-        @hits.get
-      end
-
-      def misses : Int64
-        @misses.get
-      end
-
-      def size : Int32
-        @mutex.read { @entries.size }
-      end
-
-      def clear : Nil
-        @mutex.write { @entries.clear }
-      end
-
-      def fetch(
-        path : String,
-        row_group_idx : Int32,
-        col_idx : Int32,
-        & : -> SplitBlockBloomFilter?
-      ) : SplitBlockBloomFilter?
-        key = {path, row_group_idx, col_idx}
-        if cached = @mutex.read { @entries[key]? }
-          @hits.add(1_i64)
-          return cached.filter
-        end
-        @misses.add(1_i64)
-        loaded = yield
-        @mutex.write do
-          @entries[key] = Entry.new(loaded)
-        end
-        loaded
-      end
     end
 
     alias PredicateOp = Arrow::PredicateOp
@@ -1998,8 +1768,9 @@ module Arrow
     alias ReadMetrics = Arrow::Stats::ReadMetrics
 
     # Evaluates `Arrow::Predicate`s (`RowGroupPredicate`) against Parquet `RowGroupMeta`
-    # min/max + null_count statistics and (when present) Apache Parquet Split-Block
-    # Bloom Filters to prune entire row groups before reading any column page bytes.
+    # min/max + null_count statistics (delegating to `Arrow::Stats::Pruner`) and,
+    # when present, Apache Parquet Split-Block Bloom Filters to prune entire row
+    # groups before reading any column page bytes.
     module RowGroupPruner
       extend self
 
@@ -2009,7 +1780,9 @@ module Arrow
         schema : Arrow::Schema,
         predicates : Array(RowGroupPredicate),
       ) : Bool
-        predicates.any? { |p| predicate_prunes_rg?(rg, schema, p) }
+        return false if predicates.empty?
+        cols = build_column_stats(rg, schema, predicates)
+        Arrow::Stats::Pruner.can_prune_all?(predicates, rg.num_rows, cols, schema: schema)
       end
 
       # Two-stage pruning: evaluates zero-I/O min/max & null statistics first, then
@@ -2024,167 +1797,100 @@ module Arrow
         &bloom_loader : Int32 -> SplitBlockBloomFilter?
       ) : {Bool, Bool}
         return {false, false} if predicates.empty?
-        return {true, false} if can_prune?(rg, schema, predicates)
+        cols = build_column_stats(rg, schema, predicates)
+        return {true, false} if Arrow::Stats::Pruner.can_prune_all?(predicates, rg.num_rows, cols, schema: schema)
 
         predicates.each do |p|
-          if bloom_filter_prunes_rg?(rg, schema, p, &bloom_loader)
+          if bloom_filter_prunes_rg?(rg, schema, cols, p, &bloom_loader)
             return {true, true}
           end
         end
         {false, false}
       end
 
-      private def predicate_prunes_rg?(
-        rg : RowGroupMeta,
-        schema : Arrow::Schema,
+      private def collect_referenced_columns(
         pred : RowGroupPredicate,
-      ) : Bool
+        referenced : Set(String),
+        float_neq : Set(String),
+        negated : Bool = false,
+      ) : Nil
         case pred.kind
-        when .always_false?
-          true
-        when .is_null?
-          is_null_prunes?(rg, schema, pred.column)
-        when .is_not_null?
-          is_not_null_prunes?(rg, schema, pred.column)
-        when .and?
-          l = pred.left
-          r = pred.right
-          (l ? predicate_prunes_rg?(rg, schema, l) : false) ||
-            (r ? predicate_prunes_rg?(rg, schema, r) : false)
-        when .or?
-          l = pred.left
-          r = pred.right
-          return false unless l && r
-          predicate_prunes_rg?(rg, schema, l) && predicate_prunes_rg?(rg, schema, r)
-        when .not?
-          inner = pred.left || return false
-          predicate_not_prunes_rg?(rg, schema, inner)
+        when .is_null?, .is_not_null?
+          referenced.add(pred.column)
         when .compare?
-          val = pred.value
-          return false if val.nil?
-          compare_stats_prunes?(rg, schema, pred.column, val, pred.op)
+          referenced.add(pred.column)
+          op = negated ? pred.op.negate : pred.op
+          float_neq.add(pred.column) if op.neq?
         when .in_list?
-          in_list_stats_prunes?(rg, schema, pred.column, pred.values, pred.negated?)
-        else
-          false
-        end
-      end
-
-      private def predicate_not_prunes_rg?(
-        rg : RowGroupMeta,
-        schema : Arrow::Schema,
-        inner : RowGroupPredicate,
-      ) : Bool
-        case inner.kind
-        when .always_false?
-          false
+          referenced.add(pred.column)
+          eff_neg = negated ? !pred.negated? : pred.negated?
+          float_neq.add(pred.column) if eff_neg
+        when .and?, .or?
+          if l = pred.left
+            collect_referenced_columns(l, referenced, float_neq, negated)
+          end
+          if r = pred.right
+            collect_referenced_columns(r, referenced, float_neq, negated)
+          end
         when .not?
-          inner_left = inner.left || return false
-          predicate_prunes_rg?(rg, schema, inner_left)
-        when .is_null?
-          is_not_null_prunes?(rg, schema, inner.column)
-        when .is_not_null?
-          is_null_prunes?(rg, schema, inner.column)
-        when .compare?
-          val = inner.value
-          return false if val.nil?
-          compare_stats_prunes?(rg, schema, inner.column, val, inner.op.negate)
-        when .in_list?
-          in_list_stats_prunes?(rg, schema, inner.column, inner.values, !inner.negated?)
-        when .and?
-          l = inner.left
-          r = inner.right
-          return false unless l && r
-          predicate_not_prunes_rg?(rg, schema, l) && predicate_not_prunes_rg?(rg, schema, r)
-        when .or?
-          l = inner.left
-          r = inner.right
-          (l ? predicate_not_prunes_rg?(rg, schema, l) : false) ||
-            (r ? predicate_not_prunes_rg?(rg, schema, r) : false)
-        else
-          false
-        end
-      end
-
-      private def is_null_prunes?(rg : RowGroupMeta, schema : Arrow::Schema, col_name : String) : Bool
-        col_idx = schema.index_of?(col_name)
-        return false unless col_idx
-        return true unless schema[col_idx].nullable?
-        if stats = rg.columns[col_idx].statistics
-          if nc = stats.null_count
-            return nc == 0_i64
+          if inner = pred.left
+            collect_referenced_columns(inner, referenced, float_neq, !negated)
           end
         end
-        false
       end
 
-      private def is_not_null_prunes?(rg : RowGroupMeta, schema : Arrow::Schema, col_name : String) : Bool
-        col_idx = schema.index_of?(col_name)
-        return false unless col_idx
-        if stats = rg.columns[col_idx].statistics
-          if nc = stats.null_count
-            return rg.num_rows > 0_i64 && nc >= rg.num_rows
-          end
-        end
-        false
-      end
-
-      private def in_list_stats_prunes?(
+      private def build_column_stats(
         rg : RowGroupMeta,
         schema : Arrow::Schema,
-        col_name : String,
-        vals : Array(PredicateValue)?,
-        negated : Bool,
-      ) : Bool
-        if negated
-          return false if vals.nil? || vals.empty?
-          vals.any? do |v|
-            !v.nil? && compare_stats_prunes?(rg, schema, col_name, v, PredicateOp::Neq)
+        predicates : Array(RowGroupPredicate),
+      ) : Hash(String, Arrow::Stats::ColumnStats)
+        referenced = Set(String).new
+        float_neq = Set(String).new
+        predicates.each { |p| collect_referenced_columns(p, referenced, float_neq) }
+
+        cols = Hash(String, Arrow::Stats::ColumnStats).new(initial_capacity: referenced.size)
+        referenced.each do |col_name|
+          col_idx = schema.index_of?(col_name)
+          next unless col_idx
+          field = schema[col_idx]
+          dt = field.data_type
+          stats = rg.columns[col_idx].statistics
+
+          rg_min : PredicateValue = nil
+          rg_max : PredicateValue = nil
+          if stats
+            if (min_b = stats.min_value) && (max_b = stats.max_value)
+              rg_min = decode_stat_value(min_b, dt)
+              rg_max = decode_stat_value(max_b, dt)
+            end
           end
-        else
-          return true if vals.nil? || vals.empty?
-          vals.all? do |v|
-            v.nil? || compare_stats_prunes?(rg, schema, col_name, v, PredicateOp::Eq)
+
+          null_count : Int64? = if !field.nullable?
+            0_i64
+          elsif stats && (nc = stats.null_count)
+            nc
+          elsif !rg_min.nil? && !rg_max.nil?
+            rg.num_rows == 1_i64 ? 0_i64 : 1_i64
+          else
+            nil
           end
+          next if null_count.nil?
+
+          # Parquet omits NaN count from column statistics. Under IEEE-754 semantics,
+          # `NaN != x` is true, so set `nan_count: 1` when `!=` / `NOT IN` targets a
+          # constant float column to prevent unsound NaN pruning while preserving
+          # float `>`, `>=`, `<`, `<=`, `=` pruning.
+          is_float = dt.kind.float32? || dt.kind.float64?
+          nan_count = (is_float && float_neq.includes?(col_name) && !rg_min.nil? && rg_min == rg_max) ? 1_i64 : 0_i64
+
+          cols[col_name] = Arrow::Stats::ColumnStats.new(
+            null_count: null_count,
+            min: rg_min,
+            max: rg_max,
+            nan_count: nan_count,
+          )
         end
-      end
-
-      private def compare_stats_prunes?(
-        rg : RowGroupMeta,
-        schema : Arrow::Schema,
-        col_name : String,
-        val : PredicateValue,
-        op : PredicateOp,
-      ) : Bool
-        return false if val.nil?
-        col_idx = schema.index_of?(col_name)
-        return false unless col_idx
-        stats = rg.columns[col_idx].statistics
-        return false unless stats
-
-        nc = stats.null_count || 0_i64
-        return true if rg.num_rows > 0_i64 && nc >= rg.num_rows
-
-        min_b = stats.min_value
-        max_b = stats.max_value
-        return false unless min_b && max_b
-
-        dt = schema[col_idx].data_type
-        # Parquet statistics omit NaN without recording nan_count; stay conservative for `!=` on floats.
-        return false if op.neq? && (dt.kind.float32? || dt.kind.float64?)
-
-        rg_min = decode_stat_value(min_b, dt)
-        rg_max = decode_stat_value(max_b, dt)
-        return false if rg_min.nil? || rg_max.nil?
-
-        Arrow::Stats::Pruner.can_prune_bounds?(
-          op,
-          val,
-          rg_min,
-          rg_max,
-          null_count: nc,
-          row_count: rg.num_rows,
-        )
+        cols
       end
 
       private def decode_stat_value(bytes : Bytes, dt : Arrow::DataType) : PredicateValue
@@ -2224,6 +1930,7 @@ module Arrow
       private def bloom_filter_prunes_rg?(
         rg : RowGroupMeta,
         schema : Arrow::Schema,
+        cols : Hash(String, Arrow::Stats::ColumnStats),
         pred : RowGroupPredicate,
         &bloom_loader : Int32 -> SplitBlockBloomFilter?
       ) : Bool
@@ -2231,20 +1938,20 @@ module Arrow
         when .and?
           l = pred.left
           r = pred.right
-          (l ? bloom_filter_prunes_rg?(rg, schema, l, &bloom_loader) : false) ||
-            (r ? bloom_filter_prunes_rg?(rg, schema, r, &bloom_loader) : false)
+          (l ? bloom_filter_prunes_rg?(rg, schema, cols, l, &bloom_loader) : false) ||
+            (r ? bloom_filter_prunes_rg?(rg, schema, cols, r, &bloom_loader) : false)
         when .or?
           l = pred.left
           r = pred.right
           return false unless l && r
-          left_pruned = predicate_prunes_rg?(rg, schema, l) ||
-                        bloom_filter_prunes_rg?(rg, schema, l, &bloom_loader)
+          left_pruned = Arrow::Stats::Pruner.can_prune?(l, rg.num_rows, cols, schema: schema) ||
+                        bloom_filter_prunes_rg?(rg, schema, cols, l, &bloom_loader)
           return false unless left_pruned
-          predicate_prunes_rg?(rg, schema, r) ||
-            bloom_filter_prunes_rg?(rg, schema, r, &bloom_loader)
+          Arrow::Stats::Pruner.can_prune?(r, rg.num_rows, cols, schema: schema) ||
+            bloom_filter_prunes_rg?(rg, schema, cols, r, &bloom_loader)
         when .not?
           inner = pred.left || return false
-          bloom_not_prunes_rg?(rg, schema, inner, &bloom_loader)
+          bloom_not_prunes_rg?(rg, schema, cols, inner, &bloom_loader)
         when .compare?
           return false unless pred.op.eq?
           val = pred.value
@@ -2261,13 +1968,14 @@ module Arrow
       private def bloom_not_prunes_rg?(
         rg : RowGroupMeta,
         schema : Arrow::Schema,
+        cols : Hash(String, Arrow::Stats::ColumnStats),
         inner : RowGroupPredicate,
         &bloom_loader : Int32 -> SplitBlockBloomFilter?
       ) : Bool
         case inner.kind
         when .not?
           inner_left = inner.left || return false
-          bloom_filter_prunes_rg?(rg, schema, inner_left, &bloom_loader)
+          bloom_filter_prunes_rg?(rg, schema, cols, inner_left, &bloom_loader)
         when .compare?
           return false unless inner.op.neq?
           val = inner.value
@@ -2280,18 +1988,18 @@ module Arrow
           # NOT (a OR b) <=> (NOT a) AND (NOT b) -> prune if either prunes
           l = inner.left
           r = inner.right
-          (l ? bloom_not_prunes_rg?(rg, schema, l, &bloom_loader) : false) ||
-            (r ? bloom_not_prunes_rg?(rg, schema, r, &bloom_loader) : false)
+          (l ? bloom_not_prunes_rg?(rg, schema, cols, l, &bloom_loader) : false) ||
+            (r ? bloom_not_prunes_rg?(rg, schema, cols, r, &bloom_loader) : false)
         when .and?
           # NOT (a AND b) <=> (NOT a) OR (NOT b) -> prune iff both prune
           l = inner.left
           r = inner.right
           return false unless l && r
-          left_pruned = predicate_not_prunes_rg?(rg, schema, l) ||
-                        bloom_not_prunes_rg?(rg, schema, l, &bloom_loader)
+          left_pruned = Arrow::Stats::Pruner.can_prune?(l.not, rg.num_rows, cols, schema: schema) ||
+                        bloom_not_prunes_rg?(rg, schema, cols, l, &bloom_loader)
           return false unless left_pruned
-          predicate_not_prunes_rg?(rg, schema, r) ||
-            bloom_not_prunes_rg?(rg, schema, r, &bloom_loader)
+          Arrow::Stats::Pruner.can_prune?(r.not, rg.num_rows, cols, schema: schema) ||
+            bloom_not_prunes_rg?(rg, schema, cols, r, &bloom_loader)
         else
           false
         end
@@ -2450,43 +2158,37 @@ module Arrow
       end
     end
 
-    # Dictionary encoder returning `{dict_plain_bytes, dict_count, indices, stats}`,
-    # or `nil` when dictionary encoding is not applicable (e.g., Boolean, List, or all-null).
+    # Dictionary encoder delegating off-GC hashing and high-cardinality pre-probing
+    # to `Arrow::DictionaryEncoder` and returning `{dict_plain_bytes, dict_count,
+    # indices, stats}`, or `nil` when dictionary encoding falls back to PLAIN
+    # (Boolean, List, all-null, > 1 MiB dictionary page, or high cardinality).
     module DictionaryEncoder
       extend self
 
       MAX_DICT_BYTES = 1_048_576
       ABORT_MIN_SEEN =       512
-      EMPTY_SLOT     =    -1_i32
 
-      def encode_column(col : Arrow::ColumnArray) : {Bytes, Int32, Array(UInt32), ColumnStatistics}?
+      def encode_column(
+        col : Arrow::ColumnArray,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : {Bytes, Int32, Array(UInt32), ColumnStatistics}?
         len = col.length
         null_c = col.null_count.to_i64
         return nil if len == 0 || null_c == len.to_i64
 
         case col
-        when Arrow::Int8Array
-          encode_int_as_i32(col, null_c)
-        when Arrow::Int16Array
-          encode_int_as_i32(col, null_c)
-        when Arrow::Int32Array
-          encode_prim(col, Int32, null_c)
-        when Arrow::Int64Array
-          encode_prim(col, Int64, null_c)
-        when Arrow::UInt8Array
-          encode_int_as_i32(col, null_c)
-        when Arrow::UInt16Array
-          encode_int_as_i32(col, null_c)
-        when Arrow::UInt32Array
-          encode_u32(col, null_c)
-        when Arrow::UInt64Array
-          encode_u64(col, null_c)
-        when Arrow::Float32Array
-          encode_float(col, Float32, UInt32, null_c)
-        when Arrow::Float64Array
-          encode_float(col, Float64, UInt64, null_c)
+        when Arrow::Int8Array    then encode_primitive_dict(col, null_c, pool)
+        when Arrow::Int16Array   then encode_primitive_dict(col, null_c, pool)
+        when Arrow::Int32Array   then encode_primitive_dict(col, null_c, pool)
+        when Arrow::Int64Array   then encode_primitive_dict(col, null_c, pool)
+        when Arrow::UInt8Array   then encode_primitive_dict(col, null_c, pool)
+        when Arrow::UInt16Array  then encode_primitive_dict(col, null_c, pool)
+        when Arrow::UInt32Array  then encode_primitive_dict(col, null_c, pool)
+        when Arrow::UInt64Array  then encode_primitive_dict(col, null_c, pool)
+        when Arrow::Float32Array then encode_primitive_dict(col, null_c, pool)
+        when Arrow::Float64Array then encode_primitive_dict(col, null_c, pool)
         when Arrow::Utf8ViewArray, Arrow::BinaryViewArray
-          encode_byte_array(col, null_c)
+          encode_byte_array_dict(col, null_c, pool)
         else
           # Boolean and List fall back to PLAIN per Parquet spec
           nil
@@ -2499,520 +2201,206 @@ module Arrow
         32 - max_idx.leading_zeros_count
       end
 
-      @[AlwaysInline]
-      private def mix64(v : UInt64) : UInt64
-        x = v &* 0x9E3779B97F4A7C15_u64
-        x ^= x >> 30
-        x = x &* 0xBF58476D1CE4E5B9_u64
-        x ^ (x >> 27)
+      private def copy_codes_to_array(res : Arrow::DictionaryEncodingResult) : Array(UInt32)
+        count = res.code_count
+        src = res.codes_ptr
+        Array(UInt32).build(count) do |dst|
+          Intrinsics.memcpy(dst.as(Void*), src.as(Void*), (count.to_i64 * 4_i64).to_u64, false) if count > 0
+          count
+        end
       end
 
-      @[AlwaysInline]
-      private def hash_bytes_raw(ptr : Pointer(UInt8), len : Int32) : UInt64
-        h = 0xcbf29ce484222325_u64 ^ len.to_u64
-        i = 0
-        while i + 8 <= len
-          w = 0_u64
-          Intrinsics.memcpy(pointerof(w).as(Void*), (ptr + i).as(Void*), 8_u64, false)
-          h = (h ^ w) &* 0x100000001b3_u64
-          i += 8
-        end
-        if i + 4 <= len
-          w32 = 0_u32
-          Intrinsics.memcpy(pointerof(w32).as(Void*), (ptr + i).as(Void*), 4_u64, false)
-          h = (h ^ w32.to_u64) &* 0x100000001b3_u64
-          i += 4
-        end
-        while i < len
-          h = (h ^ ptr[i].to_u64) &* 0x100000001b3_u64
-          i += 1
-        end
-        h ^ (h >> 33)
-      end
+      private def encode_primitive_dict(
+        col : Arrow::PrimitiveArray(T),
+        null_count : Int64,
+        pool : Arrow::MemoryPool,
+      ) : {Bytes, Int32, Array(UInt32), ColumnStatistics}? forall T
+        non_null = col.length - null_count.to_i32
+        phys_size = {% if T == Int8 || T == Int16 || T == UInt8 || T == UInt16 %}
+                      4
+                    {% else %}
+                      sizeof(T)
+                    {% end %}
+        max_entries = MAX_DICT_BYTES // phys_size
+        max_ratio = non_null < ABORT_MIN_SEEN ? 1.0 : 0.75
 
-      private def encode_int_as_i32(col : Arrow::PrimitiveArray(T), null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics}? forall T
-        len = col.length
-        non_null = len - null_count.to_i32
-        max_entries = MAX_DICT_BYTES // 4
-
-        cap = 256
-        mask = cap - 1
-        keys = Slice(Int32).new(cap, 0_i32)
-        vals = Slice(Int32).new(cap, EMPTY_SLOT)
-        dict_vals = Slice(Int32).new(Math.min(non_null, 256))
-        dict_size = 0
-        indices = Array(UInt32).new(non_null)
-        min_v = Int32::MAX
-        max_v = Int32::MIN
-        has_val = false
-        seen = 0
-        ptr = col.values_ptr
-        validity = col.validity
-        has_nulls = null_count > 0_i64 && !validity.nil?
-        v_aligned = has_nulls && (validity.not_nil!.bit_offset & 7) == 0
-        v_bytes = v_aligned ? (validity.not_nil!.buffer.data_ptr + (validity.not_nil!.bit_offset >> 3)) : Pointer(UInt8).null
-
-        len.times do |i|
-          if has_nulls
-            is_valid = v_aligned ? (((v_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : validity.not_nil!.valid?(i)
-            next unless is_valid
-          end
-          v = ptr[i].to_i32
-          if !has_val
-            min_v = v; max_v = v; has_val = true
-          elsif v < min_v
-            min_v = v
-          elsif v > max_v
-            max_v = v
-          end
-          seen += 1
-
-          slot = (mix64(v.to_u64!) & mask.to_u64).to_i32
-          found = EMPTY_SLOT
-          loop do
-            id = vals.to_unsafe[slot]
-            if id == EMPTY_SLOT
-              break
-            elsif keys.to_unsafe[slot] == v
-              found = id
-              break
-            end
-            slot = (slot + 1) & mask
-          end
-
-          if found == EMPTY_SLOT
-            return nil if dict_size >= max_entries
-            if seen >= ABORT_MIN_SEEN && dict_size * 4 > seen * 3
-              return nil
-            end
-            if (dict_size + 1) * 10 >= cap * 7
-              new_cap = cap * 2
-              new_mask = new_cap - 1
-              new_keys = Slice(Int32).new(new_cap, 0_i32)
-              new_vals = Slice(Int32).new(new_cap, EMPTY_SLOT)
-              cap.times do |s|
-                id = vals.to_unsafe[s]
-                next if id == EMPTY_SLOT
-                k = keys.to_unsafe[s]
-                ns = (mix64(k.to_u64!) & new_mask.to_u64).to_i32
-                while new_vals.to_unsafe[ns] != EMPTY_SLOT
-                  ns = (ns + 1) & new_mask
-                end
-                new_keys.to_unsafe[ns] = k
-                new_vals.to_unsafe[ns] = id
-              end
-              cap = new_cap
-              mask = new_mask
-              keys = new_keys
-              vals = new_vals
-              slot = (mix64(v.to_u64!) & mask.to_u64).to_i32
-              while vals.to_unsafe[slot] != EMPTY_SLOT
-                slot = (slot + 1) & mask
-              end
-            end
-            found = dict_size
-            keys.to_unsafe[slot] = v
-            vals.to_unsafe[slot] = found
-            if dict_size >= dict_vals.size
-              grown = Slice(Int32).new(Math.max(dict_vals.size * 2, dict_size + 1))
-              dict_vals.copy_to(grown)
-              dict_vals = grown
-            end
-            dict_vals.to_unsafe[dict_size] = v
-            dict_size += 1
-          end
-          indices << found.to_u32
-        end
-
-        dict_bytes = Bytes.new(dict_size * 4)
-        Intrinsics.memcpy(dict_bytes.to_unsafe.as(Void*), dict_vals.to_unsafe.as(Void*), (dict_size * 4).to_u64, false) if dict_size > 0
-        stats = ColumnStatistics.new(
-          has_val ? encode_scalar(min_v) : nil,
-          has_val ? encode_scalar(max_v) : nil,
-          null_count,
+        res = Arrow::DictionaryEncoder.encode_primitive?(
+          col,
+          pool: pool,
+          max_unique_ratio: max_ratio,
+          max_unique_count: max_entries,
+          dense_non_null: true,
         )
-        {dict_bytes, dict_size, indices, stats}
-      end
+        return nil unless res
 
-      private def encode_prim(col : Arrow::PrimitiveArray(T), type : T.class, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics}? forall T
-        len = col.length
-        non_null = len - null_count.to_i32
-        elem_size = sizeof(T)
-        max_entries = MAX_DICT_BYTES // elem_size
+        begin
+          dict_arr = res.dictionary.as(Arrow::PrimitiveArray(T))
+          dict_size = res.unique_count
+          dict_ptr = dict_arr.values_ptr
+          indices = copy_codes_to_array(res)
 
-        cap = 256
-        mask = cap - 1
-        keys = Slice(T).new(cap, T.zero)
-        vals = Slice(Int32).new(cap, EMPTY_SLOT)
-        dict_vals = Slice(T).new(Math.min(non_null, 256))
-        dict_size = 0
-        indices = Array(UInt32).new(non_null)
-        min_v = T.zero
-        max_v = T.zero
-        has_val = false
-        seen = 0
-        ptr = col.values_ptr
-        validity = col.validity
-        has_nulls = null_count > 0_i64 && !validity.nil?
-        v_aligned = has_nulls && (validity.not_nil!.bit_offset & 7) == 0
-        v_bytes = v_aligned ? (validity.not_nil!.buffer.data_ptr + (validity.not_nil!.bit_offset >> 3)) : Pointer(UInt8).null
-
-        len.times do |i|
-          if has_nulls
-            is_valid = v_aligned ? (((v_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : validity.not_nil!.valid?(i)
-            next unless is_valid
-          end
-          v = ptr[i]
-          if !has_val
-            min_v = v; max_v = v; has_val = true
-          elsif v < min_v
-            min_v = v
-          elsif v > max_v
-            max_v = v
-          end
-          seen += 1
-
-          slot = (mix64(v.to_u64!) & mask.to_u64).to_i32
-          found = EMPTY_SLOT
-          loop do
-            id = vals.to_unsafe[slot]
-            if id == EMPTY_SLOT
-              break
-            elsif keys.to_unsafe[slot] == v
-              found = id
-              break
+          {% if T == Int8 || T == Int16 || T == UInt8 || T == UInt16 %}
+            dict_bytes = Bytes.new(dict_size * 4)
+            dst_i32 = dict_bytes.to_unsafe.as(Pointer(Int32))
+            min_v = Int32::MAX
+            max_v = Int32::MIN
+            k = 0
+            while k < dict_size
+              v = dict_ptr[k].to_i32
+              {% if flag?(:big_endian) %}
+                IO::ByteFormat::LittleEndian.encode(v, dict_bytes[k * 4, 4])
+              {% else %}
+                dst_i32[k] = v
+              {% end %}
+              min_v = v if v < min_v
+              max_v = v if v > max_v
+              k &+= 1
             end
-            slot = (slot + 1) & mask
-          end
-
-          if found == EMPTY_SLOT
-            return nil if dict_size >= max_entries
-            if seen >= ABORT_MIN_SEEN && dict_size * 4 > seen * 3
-              return nil
-            end
-            if (dict_size + 1) * 10 >= cap * 7
-              new_cap = cap * 2
-              new_mask = new_cap - 1
-              new_keys = Slice(T).new(new_cap, T.zero)
-              new_vals = Slice(Int32).new(new_cap, EMPTY_SLOT)
-              cap.times do |s|
-                id = vals.to_unsafe[s]
-                next if id == EMPTY_SLOT
-                k = keys.to_unsafe[s]
-                ns = (mix64(k.to_u64!) & new_mask.to_u64).to_i32
-                while new_vals.to_unsafe[ns] != EMPTY_SLOT
-                  ns = (ns + 1) & new_mask
+            stats = ColumnStatistics.new(
+              dict_size > 0 ? PlainCodec.encode_scalar_bytes(min_v) : nil,
+              dict_size > 0 ? PlainCodec.encode_scalar_bytes(max_v) : nil,
+              null_count,
+            )
+            {dict_bytes, dict_size, indices, stats}
+          {% else %}
+            dict_bytes = Bytes.new(dict_size * sizeof(T))
+            if dict_size > 0
+              {% if flag?(:big_endian) %}
+                dict_size.times do |k|
+                  IO::ByteFormat::LittleEndian.encode(dict_ptr[k], dict_bytes[k * sizeof(T), sizeof(T)])
                 end
-                new_keys.to_unsafe[ns] = k
-                new_vals.to_unsafe[ns] = id
-              end
-              cap = new_cap
-              mask = new_mask
-              keys = new_keys
-              vals = new_vals
-              slot = (mix64(v.to_u64!) & mask.to_u64).to_i32
-              while vals.to_unsafe[slot] != EMPTY_SLOT
-                slot = (slot + 1) & mask
-              end
+              {% else %}
+                Intrinsics.memcpy(
+                  dict_bytes.to_unsafe.as(Void*),
+                  dict_ptr.as(Void*),
+                  (dict_size.to_i64 * sizeof(T).to_i64).to_u64,
+                  false,
+                )
+              {% end %}
             end
-            found = dict_size
-            keys.to_unsafe[slot] = v
-            vals.to_unsafe[slot] = found
-            if dict_size >= dict_vals.size
-              grown = Slice(T).new(Math.max(dict_vals.size * 2, dict_size + 1))
-              dict_vals.copy_to(grown)
-              dict_vals = grown
-            end
-            dict_vals.to_unsafe[dict_size] = v
-            dict_size += 1
-          end
-          indices << found.to_u32
-        end
-
-        dict_bytes = Bytes.new(dict_size * elem_size)
-        Intrinsics.memcpy(dict_bytes.to_unsafe.as(Void*), dict_vals.to_unsafe.as(Void*), (dict_size * elem_size).to_u64, false) if dict_size > 0
-        stats = ColumnStatistics.new(
-          has_val ? encode_scalar(min_v) : nil,
-          has_val ? encode_scalar(max_v) : nil,
-          null_count,
-        )
-        {dict_bytes, dict_size, indices, stats}
-      end
-
-      private def encode_u32(col : Arrow::UInt32Array, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics}?
-        encode_prim(col, UInt32, null_count)
-      end
-
-      private def encode_u64(col : Arrow::UInt64Array, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics}?
-        encode_prim(col, UInt64, null_count)
-      end
-
-      private def encode_float(col : Arrow::PrimitiveArray(T), type : T.class, bits_type : B.class, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics}? forall T, B
-        len = col.length
-        non_null = len - null_count.to_i32
-        elem_size = sizeof(T)
-        max_entries = MAX_DICT_BYTES // elem_size
-
-        cap = 256
-        mask = cap - 1
-        keys = Slice(B).new(cap, B.zero)
-        vals = Slice(Int32).new(cap, EMPTY_SLOT)
-        dict_vals = Slice(T).new(Math.min(non_null, 256))
-        dict_size = 0
-        indices = Array(UInt32).new(non_null)
-        min_v = T.zero
-        max_v = T.zero
-        has_val = false
-        seen = 0
-        ptr = col.values_ptr
-        validity = col.validity
-        has_nulls = null_count > 0_i64 && !validity.nil?
-        v_aligned = has_nulls && (validity.not_nil!.bit_offset & 7) == 0
-        v_bytes = v_aligned ? (validity.not_nil!.buffer.data_ptr + (validity.not_nil!.bit_offset >> 3)) : Pointer(UInt8).null
-
-        len.times do |i|
-          if has_nulls
-            is_valid = v_aligned ? (((v_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : validity.not_nil!.valid?(i)
-            next unless is_valid
-          end
-          v = ptr[i]
-          unless v.nan?
-            if !has_val
-              min_v = v; max_v = v; has_val = true
-            elsif v < min_v
-              min_v = v
-            elsif v > max_v
-              max_v = v
-            end
-          end
-          seen += 1
-          key = v.unsafe_as(B)
-
-          slot = (mix64(key.to_u64) & mask.to_u64).to_i32
-          found = EMPTY_SLOT
-          loop do
-            id = vals.to_unsafe[slot]
-            if id == EMPTY_SLOT
-              break
-            elsif keys.to_unsafe[slot] == key
-              found = id
-              break
-            end
-            slot = (slot + 1) & mask
-          end
-
-          if found == EMPTY_SLOT
-            return nil if dict_size >= max_entries
-            if seen >= ABORT_MIN_SEEN && dict_size * 4 > seen * 3
-              return nil
-            end
-            if (dict_size + 1) * 10 >= cap * 7
-              new_cap = cap * 2
-              new_mask = new_cap - 1
-              new_keys = Slice(B).new(new_cap, B.zero)
-              new_vals = Slice(Int32).new(new_cap, EMPTY_SLOT)
-              cap.times do |s|
-                id = vals.to_unsafe[s]
-                next if id == EMPTY_SLOT
-                k = keys.to_unsafe[s]
-                ns = (mix64(k.to_u64) & new_mask.to_u64).to_i32
-                while new_vals.to_unsafe[ns] != EMPTY_SLOT
-                  ns = (ns + 1) & new_mask
-                end
-                new_keys.to_unsafe[ns] = k
-                new_vals.to_unsafe[ns] = id
-              end
-              cap = new_cap
-              mask = new_mask
-              keys = new_keys
-              vals = new_vals
-              slot = (mix64(key.to_u64) & mask.to_u64).to_i32
-              while vals.to_unsafe[slot] != EMPTY_SLOT
-                slot = (slot + 1) & mask
-              end
-            end
-            found = dict_size
-            keys.to_unsafe[slot] = key
-            vals.to_unsafe[slot] = found
-            if dict_size >= dict_vals.size
-              grown = Slice(T).new(Math.max(dict_vals.size * 2, dict_size + 1))
-              dict_vals.copy_to(grown)
-              dict_vals = grown
-            end
-            dict_vals.to_unsafe[dict_size] = v
-            dict_size += 1
-          end
-          indices << found.to_u32
-        end
-
-        dict_bytes = Bytes.new(dict_size * elem_size)
-        Intrinsics.memcpy(dict_bytes.to_unsafe.as(Void*), dict_vals.to_unsafe.as(Void*), (dict_size * elem_size).to_u64, false) if dict_size > 0
-        stats = ColumnStatistics.new(
-          has_val ? encode_scalar(min_v) : nil,
-          has_val ? encode_scalar(max_v) : nil,
-          null_count,
-        )
-        {dict_bytes, dict_size, indices, stats}
-      end
-
-      private struct ByteSlot
-        property hash : UInt64
-        property offset : Int32
-        property len : Int32
-        property id : Int32
-
-        def initialize(@hash = 0_u64, @offset = 0, @len = 0, @id = EMPTY_SLOT)
+            stats = PlainCodec.compute_prim_stats(dict_arr, T)
+            stats.null_count = null_count
+            {dict_bytes, dict_size, indices, stats}
+          {% end %}
+        ensure
+          res.release
         end
       end
 
-      private def encode_byte_array(col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray, null_count : Int64) : {Bytes, Int32, Array(UInt32), ColumnStatistics}?
-        len = col.length
-        non_null = len - null_count.to_i32
+      private def encode_byte_array_dict(
+        col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
+        null_count : Int64,
+        pool : Arrow::MemoryPool,
+      ) : {Bytes, Int32, Array(UInt32), ColumnStatistics}?
+        non_null = col.length - null_count.to_i32
+        max_ratio = non_null < ABORT_MIN_SEEN ? 1.0 : 0.75
 
-        cap = 256
-        mask = cap - 1
-        table = Slice(ByteSlot).new(cap) { ByteSlot.new }
-        dict_io = IO::Memory.new(4096)
-        dict_size = 0
-        indices = Array(UInt32).new(non_null)
-        seen = 0
+        temp_utf8 : Arrow::Utf8ViewArray? = nil
+        utf8_col = if col.is_a?(Arrow::Utf8ViewArray)
+                     col
+                   else
+                     v_ret = col.views.retain
+                     b_ret = Array(Arrow::AlignedBuffer).new(col.data_buffers.size)
+                     val_ret : Arrow::ValidityBitmap? = nil
+                     begin
+                       col.data_buffers.each { |b| b_ret << b.retain }
+                       val_ret = col.validity.try(&.retain)
+                       wrapped = Arrow::Utf8ViewArray.new(v_ret, b_ret, col.length, val_ret)
+                       temp_utf8 = wrapped
+                       wrapped
+                     rescue ex
+                       val_ret.try(&.release)
+                       b_ret.each(&.release)
+                       v_ret.release
+                       raise ex
+                     end
+                   end
 
-        has_val = false
-        min_off = 0
-        min_len = 0
-        max_off = 0
-        max_len = 0
+        res : Arrow::DictionaryEncodingResult? = nil
+        begin
+          res = Arrow::DictionaryEncoder.encode_utf8_view?(
+            utf8_col,
+            pool: pool,
+            max_unique_ratio: max_ratio,
+            max_unique_count: MAX_DICT_BYTES // 4,
+            max_dict_bytes: MAX_DICT_BYTES.to_i64,
+            dense_non_null: true,
+          )
+          return nil unless res
 
-        vptr = col.views_ptr
-        buf_ptrs = col.data_buffers.map(&.data_ptr)
-        bptrs = buf_ptrs.to_unsafe
-        validity = col.validity
-        has_nulls = null_count > 0_i64 && !validity.nil?
-        v_aligned = has_nulls && (validity.not_nil!.bit_offset & 7) == 0
-        v_bytes = v_aligned ? (validity.not_nil!.buffer.data_ptr + (validity.not_nil!.bit_offset >> 3)) : Pointer(UInt8).null
+          dict_arr = res.dictionary.as(Arrow::Utf8ViewArray)
+          dict_size = res.unique_count
+          vptr = dict_arr.views_ptr
+          bptrs = dict_arr.data_buffers.map(&.data_ptr).to_unsafe
 
-        len.times do |i|
-          if has_nulls
-            is_valid = v_aligned ? (((v_bytes[i >> 3] >> (i & 7)) & 1_u8) != 0_u8) : validity.not_nil!.valid?(i)
-            next unless is_valid
-          end
-          vp = vptr + i
-          slen = vp.value.length
-          src = if slen <= Arrow::StringView::INLINE_MAX_LEN
-                  vp.as(Pointer(UInt8)) + 4
-                else
-                  bptrs[vp.value.buffer_index] + vp.value.buffer_offset
-                end
-          seen += 1
-
-          h = hash_bytes_raw(src, slen)
-          slot = (h & mask.to_u64).to_i32
-          found = EMPTY_SLOT
-          dbuf = dict_io.buffer
-          tptr = table.to_unsafe
-
-          loop do
-            entry = tptr[slot]
-            if entry.id == EMPTY_SLOT
-              break
-            elsif entry.hash == h && entry.len == slen &&
-                  (slen == 0 || Arrow::AlignedLibC.memcmp((dbuf + entry.offset).as(Void*), src.as(Void*), slen.to_u64) == 0)
-              found = entry.id
-              break
-            end
-            slot = (slot + 1) & mask
+          total_plain_bytes = 0_i64
+          k = 0
+          while k < dict_size
+            total_plain_bytes &+= 4_i64 &+ vptr[k].length.to_i64
+            return nil if total_plain_bytes > MAX_DICT_BYTES.to_i64
+            k &+= 1
           end
 
-          if found == EMPTY_SLOT
-            return nil if dict_io.bytesize + 4 + slen > MAX_DICT_BYTES
-            if seen >= ABORT_MIN_SEEN && dict_size * 4 > seen * 3
-              return nil
-            end
-            if (dict_size + 1) * 10 >= cap * 7
-              new_cap = cap * 2
-              new_mask = new_cap - 1
-              new_table = Slice(ByteSlot).new(new_cap) { ByteSlot.new }
-              ntptr = new_table.to_unsafe
-              cap.times do |s|
-                e = tptr[s]
-                next if e.id == EMPTY_SLOT
-                ns = (e.hash & new_mask.to_u64).to_i32
-                while ntptr[ns].id != EMPTY_SLOT
-                  ns = (ns + 1) & new_mask
-                end
-                ntptr[ns] = e
-              end
-              cap = new_cap
-              mask = new_mask
-              table = new_table
-              tptr = ntptr
-              slot = (h & mask.to_u64).to_i32
-              while tptr[slot].id != EMPTY_SLOT
-                slot = (slot + 1) & mask
-              end
+          dict_bytes = Bytes.new(total_plain_bytes.to_i32)
+          out_ptr = dict_bytes.to_unsafe
+          pos = 0
+          has_val = false
+          min_off = 0
+          min_len = 0
+          max_off = 0
+          max_len = 0
+
+          k = 0
+          while k < dict_size
+            vp = vptr + k
+            slen = vp.value.length
+            src = if slen <= Arrow::StringView::INLINE_MAX_LEN
+                    vp.as(Pointer(UInt8)) + 4
+                  else
+                    bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                  end
+            slen_i32 = slen.to_i32
+            {% if flag?(:big_endian) %}
+              IO::ByteFormat::LittleEndian.encode(slen_i32, dict_bytes[pos, 4])
+            {% else %}
+              Intrinsics.memcpy((out_ptr + pos).as(Void*), pointerof(slen_i32).as(Void*), 4_u64, false)
+            {% end %}
+            pos &+= 4
+            payload_off = pos
+            if slen > 0
+              Intrinsics.memcpy((out_ptr + pos).as(Void*), src.as(Void*), slen.to_u64, false)
+              pos &+= slen
             end
 
-            dict_io.write_bytes(slen.to_i32, IO::ByteFormat::LittleEndian)
-            payload_off = dict_io.bytesize
-            dict_io.write(Bytes.new(src, slen)) if slen > 0
-            found = dict_size
-            tptr[slot] = ByteSlot.new(h, payload_off, slen, found)
-            dict_size += 1
-
-            # Min/max only needs updating on unique dictionary entries!
-            dbuf2 = dict_io.buffer
             if !has_val
               min_off = payload_off; min_len = slen
               max_off = payload_off; max_len = slen
               has_val = true
-            elsif compare_raw_bytes(dbuf2 + payload_off, slen, dbuf2 + min_off, min_len) < 0
+            elsif Arrow::BytesUtil.compare_raw_bytes(out_ptr + payload_off, slen, out_ptr + min_off, min_len) < 0
               min_off = payload_off; min_len = slen
-            elsif compare_raw_bytes(dbuf2 + payload_off, slen, dbuf2 + max_off, max_len) > 0
+            elsif Arrow::BytesUtil.compare_raw_bytes(out_ptr + payload_off, slen, out_ptr + max_off, max_len) > 0
               max_off = payload_off; max_len = slen
             end
+            k &+= 1
           end
 
-          indices << found.to_u32
+          indices = copy_codes_to_array(res)
+          stats = ColumnStatistics.new(
+            has_val ? copy_bytes(Bytes.new(out_ptr + min_off, min_len)) : nil,
+            has_val ? copy_bytes(Bytes.new(out_ptr + max_off, max_len)) : nil,
+            null_count,
+          )
+          {dict_bytes, dict_size, indices, stats}
+        ensure
+          res.try(&.release)
+          temp_utf8.try(&.release)
         end
-
-        dict_slice = dict_io.to_slice
-        stats = ColumnStatistics.new(
-          has_val ? copy_bytes(Bytes.new(dict_slice.to_unsafe + min_off, min_len)) : nil,
-          has_val ? copy_bytes(Bytes.new(dict_slice.to_unsafe + max_off, max_len)) : nil,
-          null_count,
-        )
-        {dict_slice, dict_size, indices, stats}
-      end
-
-      private def encode_scalar(v : T) : Bytes forall T
-        io = IO::Memory.new(sizeof(T))
-        io.write_bytes(v, IO::ByteFormat::LittleEndian)
-        io.to_slice
       end
 
       private def copy_bytes(src : Bytes) : Bytes
         copy = Bytes.new(src.size)
         src.copy_to(copy)
         copy
-      end
-
-      @[AlwaysInline]
-      private def compare_raw_bytes(p1 : Pointer(UInt8), l1 : Int32, p2 : Pointer(UInt8), l2 : Int32) : Int32
-        min_len = l1 < l2 ? l1 : l2
-        if min_len > 0
-          b1 = p1[0]
-          b2 = p2[0]
-          return b1.to_i32 - b2.to_i32 if b1 != b2
-          if min_len > 1
-            c = Arrow::AlignedLibC.memcmp((p1 + 1).as(Void*), (p2 + 1).as(Void*), (min_len - 1).to_u64)
-            return c if c != 0
-          end
-        end
-        l1 <=> l2
-      end
-
-      private def compare_bytes(a : Bytes, b : Bytes) : Int32
-        compare_raw_bytes(a.to_unsafe, a.size, b.to_unsafe, b.size)
       end
     end
 
@@ -3054,12 +2442,14 @@ module Arrow
           s = @@pool_mutex.synchronize { @@pool.pop? }
           if s
             if use_zstd && s.zstd_cctx.nil?
-              s.zstd_cctx = ZstdCodec.acquire_cctx
+              s.zstd_cctx = ::Zstd.acquire_cctx
             end
             s
           else
             new(use_zstd)
           end
+        rescue ex : ::Zstd::Error
+          raise Error.new(ex.message)
         end
 
         def initialize(use_zstd : Bool)
@@ -3068,7 +2458,15 @@ module Arrow
           @header_io = IO::Memory.new(128)
           @comp_buf = Bytes.empty
           @snappy_ht = nil
-          @zstd_cctx = use_zstd ? ZstdCodec.acquire_cctx : nil
+          @zstd_cctx = if use_zstd
+                         begin
+                           ::Zstd.acquire_cctx
+                         rescue ex : ::Zstd::Error
+                           raise Error.new(ex.message)
+                         end
+                       else
+                         nil
+                       end
         end
 
         def values_io : IO::Memory
@@ -3080,28 +2478,30 @@ module Arrow
           when .uncompressed?
             raw
           when .snappy?
-            bound = SnappyCodec.max_compressed_length(raw.size)
+            bound = ::Snappy.max_compressed_length(raw.size)
             if @comp_buf.size < bound
               @comp_buf = Bytes.new(Math.max(bound, @comp_buf.size * 2))
             end
-            ht = @snappy_ht ||= Slice(UInt16).new(SnappyCodec::HASH_SIZE, 0_u16)
-            written = SnappyCodec.compress_into(raw, @comp_buf.to_unsafe, ht)
+            ht = @snappy_ht ||= Slice(UInt16).new(::Snappy::HASH_SIZE, 0_u16)
+            written = ::Snappy.compress_into(raw, @comp_buf.to_unsafe, ht)
             @comp_buf[0, written]
           when .gzip?
             buf = IO::Memory.new
             Compress::Gzip::Writer.open(buf) { |gz| gz.write(raw) }
             buf.to_slice
           when .zstd?
-            bound = ZstdCodec.compress_bound(raw.size)
+            bound = ::Zstd.compress_bound(raw.size)
             if @comp_buf.size < bound
               @comp_buf = Bytes.new(Math.max(bound, @comp_buf.size * 2))
             end
-            cctx = @zstd_cctx ||= ZstdCodec.acquire_cctx
-            written = ZstdCodec.compress_with_ctx(cctx, raw, @comp_buf, level: 1)
+            cctx = @zstd_cctx ||= ::Zstd.acquire_cctx
+            written = ::Zstd.compress_into_with_ctx(cctx, raw, @comp_buf, level: 1)
             @comp_buf[0, written]
           else
             raise UnsupportedError.new("Parquet writer compression #{codec} not supported yet")
           end
+        rescue ex : ::Zstd::Error | ::Snappy::Error
+          raise Error.new(ex.message)
         end
 
         def close : Nil
@@ -3131,7 +2531,7 @@ module Arrow
           unless kept
             if cctx = @zstd_cctx
               @zstd_cctx = nil
-              ZstdCodec.release_cctx(cctx)
+              ::Zstd.release_cctx(cctx)
             end
           end
         end
@@ -3363,7 +2763,7 @@ module Arrow
             encodings = [Encoding::Plain, Encoding::Rle]
             stats : ColumnStatistics
 
-            dict_res = options.use_dictionary? ? DictionaryEncoder.encode_column(col) : nil
+            dict_res = options.use_dictionary? ? DictionaryEncoder.encode_column(col, pool) : nil
 
             if has_bloom_cols && options.bloom_filter_columns.includes?(field.name) && Hasher.supported_type?(field.data_type)
               ndv = if dr = dict_res
@@ -3567,28 +2967,16 @@ module Arrow
 
       def read_metadata(io : IO) : FileMetaData
         # Parquet layout: PAR1 ... [FileMetaData] [4-byte LE footer len] PAR1
-        if io.is_a?(IO::Memory)
-          return read_metadata_from_bytes(Bytes.new(io.buffer, io.bytesize))
-        end
-
-        io.seek(0, IO::Seek::End)
-        file_size = io.pos.to_i64
+        tail, _tail_offset, file_size = Arrow::File::IOUtils.read_tail(io, FOOTER_TAIL_READ_BYTES.to_i32)
         raise Error.new("Parquet file too small (#{file_size} bytes)") if file_size < 12_i64
 
-        tail_len = Math.min(file_size, FOOTER_TAIL_READ_BYTES).to_i32
-        io.seek(file_size - tail_len.to_i64, IO::Seek::Set)
-        tail = Bytes.new(tail_len)
-        io.read_fully(tail)
-
         footer_len = parse_footer_tail(tail, file_size)
-        if footer_len + 8 <= tail_len
-          footer_slice = Bytes.new(tail.to_unsafe + (tail_len - 8 - footer_len), footer_len)
+        if footer_len + 8 <= tail.size
+          footer_slice = Bytes.new(tail.to_unsafe + (tail.size - 8 - footer_len), footer_len)
           return FileMetaData.read_thrift(Thrift::Reader.new(IO::Memory.new(footer_slice, writable: false)))
         end
 
-        io.seek(file_size - 8_i64 - footer_len.to_i64, IO::Seek::Set)
-        footer_bytes = Bytes.new(footer_len)
-        io.read_fully(footer_bytes)
+        footer_bytes = Arrow::File::IOUtils.read_range(io, file_size - 8_i64 - footer_len.to_i64, footer_len)
         FileMetaData.read_thrift(Thrift::Reader.new(IO::Memory.new(footer_bytes, writable: false)))
       end
 
@@ -3658,13 +3046,11 @@ module Arrow
         return nil unless bf_off && bf_off >= 0_i64
 
         if (bf_len = chunk.bloom_filter_length) && bf_len > 0 && bf_len <= MAX_BLOOM_FILTER_BYTES
-          if io.is_a?(IO::Memory)
-            return nil if bf_off + bf_len.to_i64 > io.bytesize.to_i64
-            return parse_bloom_filter_bytes(Bytes.new(io.buffer + bf_off.to_i32, bf_len))
+          raw = begin
+            Arrow::File::IOUtils.read_range(io, bf_off, bf_len)
+          rescue IO::EOFError
+            return nil
           end
-          io.seek(bf_off, IO::Seek::Set)
-          raw = Bytes.new(bf_len)
-          io.read_fully(raw)
           return parse_bloom_filter_bytes(raw)
         end
 
@@ -3779,7 +3165,7 @@ module Arrow
             bytes
           when .snappy?
             return Bytes.empty if bytes.empty?
-            ulen = SnappyCodec.uncompressed_length(bytes)
+            ulen = ::Snappy.uncompressed_length(bytes)
             return Bytes.empty if ulen == 0
             if ulen < 0 || ulen > MAX_PAGE_BYTES
               raise Error.new("Invalid Snappy uncompressed page size: #{ulen}")
@@ -3788,7 +3174,7 @@ module Arrow
               doubled = Math.min(@decomp_buf.size.to_i64 * 2_i64, MAX_PAGE_BYTES.to_i64).to_i32
               @decomp_buf = Bytes.new(Math.max(ulen, doubled))
             end
-            written = SnappyCodec.decompress_into(bytes, @decomp_buf.to_unsafe, ulen)
+            written = ::Snappy.decompress_into(bytes, @decomp_buf.to_unsafe, ulen)
             @decomp_buf[0, written]
           when .gzip?
             buf = IO::Memory.new(Math.min(uncompressed_size, 65_536))
@@ -3812,12 +3198,14 @@ module Arrow
               doubled = Math.min(@decomp_buf.size.to_i64 * 2_i64, MAX_PAGE_BYTES.to_i64).to_i32
               @decomp_buf = Bytes.new(Math.max(uncompressed_size, doubled))
             end
-            dctx = @zstd_dctx ||= ZstdCodec.acquire_dctx
-            written = ZstdCodec.decompress_with_ctx(dctx, bytes, @decomp_buf[0, uncompressed_size])
+            dctx = @zstd_dctx ||= ::Zstd.acquire_dctx
+            written = ::Zstd.decompress_into_with_ctx(dctx, bytes, @decomp_buf[0, uncompressed_size])
             @decomp_buf[0, written]
           else
             raise UnsupportedError.new("Parquet reader compression #{codec} not supported yet")
           end
+        rescue ex : ::Zstd::Error | ::Snappy::Error
+          raise Error.new(ex.message)
         end
 
         def close : Nil
@@ -3836,7 +3224,7 @@ module Arrow
           unless kept
             if dctx = @zstd_dctx
               @zstd_dctx = nil
-              ZstdCodec.release_dctx(dctx)
+              ::Zstd.release_dctx(dctx)
             end
           end
         end
@@ -3929,7 +3317,7 @@ module Arrow
           end
 
           if parts.empty?
-            PlainCodec.decode_column_bytes(Bytes.empty, field.data_type, 0, nil, pool)[0]
+            Arrow::ColumnArray.empty(field.data_type, pool)
           elsif parts.size == 1
             parts.pop
           else
@@ -4049,71 +3437,29 @@ module Arrow
         when Arrow::Utf8ViewArray, Arrow::BinaryViewArray
           # Zero-copy dictionary gather: retain dict's out-of-line data_buffers directly
           # and copy 16-byte StringView slots straight into a pre-allocated AlignedBuffer!
-          views_buf = Arrow::AlignedBuffer.allocate(num_values.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: !validity.nil?)
+          views_buf = Arrow::AlignedBuffer.allocate(num_values.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: false)
           dst_views = views_buf.as_ptr(Arrow::StringView)
           dict_views = dict.views_ptr
+          retained_bufs = [] of Arrow::AlignedBuffer
           begin
             if validity.nil?
               i = 0
               while i < num_values
                 dst_views[i] = dict_views[indices[i]]
-                i += 1
-              end
-            elsif validity.bit_offset == 0
-              words = validity.buffer.as_ptr(UInt64)
-              full_words = num_values >> 6
-              idx_pos = 0
-              w_idx = 0
-              while w_idx < full_words
-                w = words[w_idx]
-                base = w_idx << 6
-                if w == 0xFFFF_FFFF_FFFF_FFFF_u64
-                  k = 0
-                  while k < 64
-                    dst_views[base + k] = dict_views[indices[idx_pos + k]]
-                    k += 1
-                  end
-                  idx_pos += 64
-                else
-                  while w != 0_u64
-                    tz = w.trailing_zeros_count
-                    dst_views[base + tz] = dict_views[indices[idx_pos]]
-                    idx_pos += 1
-                    w &= w - 1_u64
-                  end
-                end
-                w_idx += 1
-              end
-              rem_start = full_words << 6
-              if rem_start < num_values
-                rem_bits = num_values - rem_start
-                w = words[full_words] & ((1_u64 << rem_bits) - 1_u64)
-                while w != 0_u64
-                  tz = w.trailing_zeros_count
-                  dst_views[rem_start + tz] = dict_views[indices[idx_pos]]
-                  idx_pos += 1
-                  w &= w - 1_u64
-                end
+                i &+= 1
               end
             else
-              idx_pos = 0
-              i = 0
-              while i < num_values
-                if validity.valid?(i)
-                  dst_views[i] = dict_views[indices[idx_pos]]
-                  idx_pos += 1
-                end
-                i += 1
-              end
+              validity.gather_with_validity(dst_views, dict_views, indices, num_values, Arrow::StringView.new)
             end
 
-            retained_bufs = dict.data_buffers.map(&.retain)
+            dict.data_buffers.each { |b| retained_bufs << b.retain }
             if dt.kind.binary_view? || dict.is_a?(Arrow::BinaryViewArray)
               Arrow::BinaryViewArray.new(views_buf, retained_bufs, num_values, validity)
             else
               Arrow::Utf8ViewArray.new(views_buf, retained_bufs, num_values, validity)
             end
           rescue ex
+            retained_bufs.each(&.release)
             views_buf.release
             raise ex
           end
@@ -4131,7 +3477,7 @@ module Arrow
         validity : Arrow::ValidityBitmap?,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : Arrow::PrimitiveArray(T) forall T
-        buf = Arrow::AlignedBuffer.allocate(num_values * sizeof(T), pool: pool, zero: !validity.nil?)
+        buf = Arrow::AlignedBuffer.allocate(num_values * sizeof(T), pool: pool, zero: false)
         dst = buf.as_ptr(T)
         src = dict.values_ptr
         begin
@@ -4139,78 +3485,15 @@ module Arrow
             i = 0
             while i < num_values
               dst[i] = src[indices[i]]
-              i += 1
-            end
-          elsif validity.bit_offset == 0
-            words = validity.buffer.as_ptr(UInt64)
-            full_words = num_values >> 6
-            idx_pos = 0
-            w_idx = 0
-            while w_idx < full_words
-              w = words[w_idx]
-              base = w_idx << 6
-              if w == 0xFFFF_FFFF_FFFF_FFFF_u64
-                k = 0
-                while k < 64
-                  dst[base + k] = src[indices[idx_pos + k]]
-                  k += 1
-                end
-                idx_pos += 64
-              else
-                while w != 0_u64
-                  tz = w.trailing_zeros_count
-                  dst[base + tz] = src[indices[idx_pos]]
-                  idx_pos += 1
-                  w &= w - 1_u64
-                end
-              end
-              w_idx += 1
-            end
-            rem_start = full_words << 6
-            if rem_start < num_values
-              rem_bits = num_values - rem_start
-              w = words[full_words] & ((1_u64 << rem_bits) - 1_u64)
-              while w != 0_u64
-                tz = w.trailing_zeros_count
-                dst[rem_start + tz] = src[indices[idx_pos]]
-                idx_pos += 1
-                w &= w - 1_u64
-              end
+              i &+= 1
             end
           else
-            idx_pos = 0
-            i = 0
-            while i < num_values
-              if validity.valid?(i)
-                dst[i] = src[indices[idx_pos]]
-                idx_pos += 1
-              end
-              i += 1
-            end
+            validity.gather_with_validity(dst, src, indices, num_values)
           end
           Arrow::PrimitiveArray(T).new(buf, num_values, validity, dt)
         rescue ex
           buf.release
           raise ex
-        end
-      end
-
-      private def decompress(bytes : Bytes, codec : Compression, uncompressed_size : Int32) : Bytes
-        case codec
-        when .uncompressed?
-          bytes
-        when .snappy?
-          SnappyCodec.decompress(bytes)
-        when .gzip?
-          buf = IO::Memory.new(uncompressed_size)
-          Compress::Gzip::Reader.open(IO::Memory.new(bytes, writable: false)) do |gz|
-            IO.copy(gz, buf)
-          end
-          buf.to_slice
-        when .zstd?
-          ZstdCodec.decompress(bytes, uncompressed_size)
-        else
-          raise UnsupportedError.new("Parquet reader compression #{codec} not supported yet")
         end
       end
 
@@ -4260,54 +3543,25 @@ module Arrow
         metrics : ReadMetrics? = nil,
       ) : Array(Arrow::RecordBatch)
         meta = metadata || read_metadata(io)
+        return [] of Arrow::RecordBatch if (lim = limit) && lim <= 0_i64
         full_schema = meta.to_arrow_schema
-        batches = [] of Arrow::RecordBatch
-        emitted = 0_i64
-        sc = Scratch.acquire
-
+        raw = RowGroupBatchStream.new(
+          io: io,
+          meta: meta,
+          full_schema: full_schema,
+          projection: projection,
+          predicates: predicates,
+          pool: pool,
+          metrics: metrics,
+          bloom_cache: bloom_cache,
+          cache_key: cache_key,
+          record_rows: false,
+        )
+        stream = Arrow::File::LimitedBatchStream.new(raw, limit: limit, metrics: metrics)
         begin
-          meta.row_groups.each_with_index do |rg, rg_idx|
-            break if limit && emitted >= limit
-
-            unless predicates.empty?
-              pruned, via_bloom = RowGroupPruner.prune_row_group(rg, full_schema, predicates) do |col_idx|
-                if cache = bloom_cache
-                  cache.fetch(cache_key, rg_idx, col_idx) { read_bloom_filter(io, rg.columns[col_idx]) }
-                else
-                  read_bloom_filter(io, rg.columns[col_idx])
-                end
-              end
-              if pruned
-                metrics.try do |m|
-                  m.record_row_group_pruned
-                  m.record_bloom_pruned if via_bloom
-                end
-                next
-              end
-            end
-
-            batch = read_row_group(io, meta, rg_idx, projection, pool, sc, full_schema)
-            if limit
-              rem = (limit - emitted).to_i32
-              if batch.row_count > rem
-                sliced = batch.slice(0, rem)
-                batch.release
-                batch = sliced
-              end
-            end
-            emitted += batch.row_count.to_i64
-            metrics.try do |m|
-              m.record_row_group_read
-              m.record_rows_read(batch.row_count)
-            end
-            batches << batch
-          end
-          batches
-        rescue ex
-          batches.each(&.release)
-          raise ex
+          stream.collect_batches
         ensure
-          sc.close
+          stream.close
         end
       end
 
