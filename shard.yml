@@ -18,8 +18,23 @@ dependencies:
   arrow-select:
     github: arrow-cr/arrow-select
     branch: main
+  arrow-predicate:
+    github: arrow-cr/arrow-predicate
+    branch: main
+  arrow-stats:
+    github: arrow-cr/arrow-stats
+    branch: main
+  arrow-file:
+    github: arrow-cr/arrow-file
+    branch: main
   object-store:
     github: object-store-cr/object-store
+    branch: main
+  snappy:
+    github: compress-cr/snappy
+    branch: main
+  zstd:
+    github: compress-cr/zstd
     branch: main
 
 crystal: '>= 1.22.0'

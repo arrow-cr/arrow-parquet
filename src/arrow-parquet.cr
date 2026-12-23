@@ -1,12 +1,18 @@
 require "arrow-array"
 require "arrow-select"
+require "arrow-predicate"
+require "arrow-stats"
+require "arrow-file"
 require "object-store"
+require "snappy"
+require "zstd"
 
 require "./arrow/parquet/sbbf"
 require "./arrow/parquet/thrift"
 require "./arrow/parquet/metadata"
 require "./arrow/parquet/codecs"
 require "./arrow/parquet/parquet"
+require "./arrow/parquet/format"
 
 module Arrow
   module Parquet

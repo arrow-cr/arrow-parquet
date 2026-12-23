@@ -3,6 +3,8 @@ require "json"
 require "sync"
 require "arrow-array"
 require "arrow-select"
+require "arrow-predicate"
+require "arrow-stats"
 require "object-store"
 require "./sbbf"
 require "./metadata"
@@ -1990,94 +1992,18 @@ module Arrow
       end
     end
 
-    enum PredicateOp : UInt8
-      Eq
-      Lt
-      Lte
-      Gt
-      Gte
-    end
+    alias PredicateOp = Arrow::PredicateOp
+    alias PredicateValue = Arrow::PredicateValue
+    alias RowGroupPredicate = Arrow::Predicate
+    alias ReadMetrics = Arrow::Stats::ReadMetrics
 
-    alias PredicateValue = Bool | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64 | String | Bytes
-
-    # Pure Arrow/Parquet row-group pruning predicate supporting comparisons,
-    # IN lists, and AND/OR boolean combinators without external planner dependencies.
-    class RowGroupPredicate
-      enum Kind : UInt8
-        Compare
-        InList
-        And
-        Or
-      end
-
-      getter kind : Kind
-      getter column : String
-      getter op : PredicateOp
-      getter value : PredicateValue?
-      getter values : Array(PredicateValue)?
-      getter left : RowGroupPredicate?
-      getter right : RowGroupPredicate?
-
-      def initialize(
-        @kind : Kind,
-        @column : String = "",
-        @op : PredicateOp = PredicateOp::Eq,
-        @value : PredicateValue? = nil,
-        @values : Array(PredicateValue)? = nil,
-        @left : RowGroupPredicate? = nil,
-        @right : RowGroupPredicate? = nil,
-      )
-      end
-
-      def self.eq(column : String, value : PredicateValue) : RowGroupPredicate
-        new(Kind::Compare, column: column, op: PredicateOp::Eq, value: value)
-      end
-
-      def self.lt(column : String, value : PredicateValue) : RowGroupPredicate
-        new(Kind::Compare, column: column, op: PredicateOp::Lt, value: value)
-      end
-
-      def self.lte(column : String, value : PredicateValue) : RowGroupPredicate
-        new(Kind::Compare, column: column, op: PredicateOp::Lte, value: value)
-      end
-
-      def self.gt(column : String, value : PredicateValue) : RowGroupPredicate
-        new(Kind::Compare, column: column, op: PredicateOp::Gt, value: value)
-      end
-
-      def self.gte(column : String, value : PredicateValue) : RowGroupPredicate
-        new(Kind::Compare, column: column, op: PredicateOp::Gte, value: value)
-      end
-
-      def self.in_list(column : String, values : Enumerable(PredicateValue)) : RowGroupPredicate
-        list = Array(PredicateValue).new
-        values.each { |v| list << v }
-        new(Kind::InList, column: column, values: list)
-      end
-
-      def self.and(left : RowGroupPredicate, right : RowGroupPredicate) : RowGroupPredicate
-        new(Kind::And, left: left, right: right)
-      end
-
-      def self.or(left : RowGroupPredicate, right : RowGroupPredicate) : RowGroupPredicate
-        new(Kind::Or, left: left, right: right)
-      end
-    end
-
-    # Counters collected by `Reader.read_all` describing row-group pruning and I/O.
-    class ReadMetrics
-      property row_groups_read : Int32 = 0
-      property row_groups_pruned : Int32 = 0
-      property bloom_pruned : Int32 = 0
-    end
-
-    # Evaluates pure `RowGroupPredicate`s against Parquet `RowGroupMeta` min/max
-    # statistics and (when present) Apache Parquet Split-Block Bloom Filters
-    # to prune entire row groups before reading any column page bytes.
+    # Evaluates `Arrow::Predicate`s (`RowGroupPredicate`) against Parquet `RowGroupMeta`
+    # min/max + null_count statistics and (when present) Apache Parquet Split-Block
+    # Bloom Filters to prune entire row groups before reading any column page bytes.
     module RowGroupPruner
       extend self
 
-      # Returns `true` if the row group can be safely skipped by min/max stats alone.
+      # Returns `true` if the row group can be safely skipped by min/max & null stats alone.
       def can_prune?(
         rg : RowGroupMeta,
         schema : Arrow::Schema,
@@ -2086,7 +2012,7 @@ module Arrow
         predicates.any? { |p| predicate_prunes_rg?(rg, schema, p) }
       end
 
-      # Two-stage pruning: evaluates zero-I/O min/max statistics first, then
+      # Two-stage pruning: evaluates zero-I/O min/max & null statistics first, then
       # consults Parquet Split-Block Bloom Filters (loaded via the yielded
       # `col_idx -> SplitBlockBloomFilter?` callback) ONLY for row groups not
       # already pruned by min/max stats.
@@ -2114,26 +2040,112 @@ module Arrow
         pred : RowGroupPredicate,
       ) : Bool
         case pred.kind
+        when .always_false?
+          true
+        when .is_null?
+          is_null_prunes?(rg, schema, pred.column)
+        when .is_not_null?
+          is_not_null_prunes?(rg, schema, pred.column)
         when .and?
           l = pred.left
           r = pred.right
-          return false unless l && r
-          predicate_prunes_rg?(rg, schema, l) || predicate_prunes_rg?(rg, schema, r)
+          (l ? predicate_prunes_rg?(rg, schema, l) : false) ||
+            (r ? predicate_prunes_rg?(rg, schema, r) : false)
         when .or?
           l = pred.left
           r = pred.right
           return false unless l && r
           predicate_prunes_rg?(rg, schema, l) && predicate_prunes_rg?(rg, schema, r)
+        when .not?
+          inner = pred.left || return false
+          predicate_not_prunes_rg?(rg, schema, inner)
         when .compare?
           val = pred.value
           return false if val.nil?
           compare_stats_prunes?(rg, schema, pred.column, val, pred.op)
         when .in_list?
-          vals = pred.values
-          return false if vals.nil? || vals.empty?
-          vals.all? { |v| compare_stats_prunes?(rg, schema, pred.column, v, PredicateOp::Eq) }
+          in_list_stats_prunes?(rg, schema, pred.column, pred.values, pred.negated?)
         else
           false
+        end
+      end
+
+      private def predicate_not_prunes_rg?(
+        rg : RowGroupMeta,
+        schema : Arrow::Schema,
+        inner : RowGroupPredicate,
+      ) : Bool
+        case inner.kind
+        when .always_false?
+          false
+        when .not?
+          inner_left = inner.left || return false
+          predicate_prunes_rg?(rg, schema, inner_left)
+        when .is_null?
+          is_not_null_prunes?(rg, schema, inner.column)
+        when .is_not_null?
+          is_null_prunes?(rg, schema, inner.column)
+        when .compare?
+          val = inner.value
+          return false if val.nil?
+          compare_stats_prunes?(rg, schema, inner.column, val, inner.op.negate)
+        when .in_list?
+          in_list_stats_prunes?(rg, schema, inner.column, inner.values, !inner.negated?)
+        when .and?
+          l = inner.left
+          r = inner.right
+          return false unless l && r
+          predicate_not_prunes_rg?(rg, schema, l) && predicate_not_prunes_rg?(rg, schema, r)
+        when .or?
+          l = inner.left
+          r = inner.right
+          (l ? predicate_not_prunes_rg?(rg, schema, l) : false) ||
+            (r ? predicate_not_prunes_rg?(rg, schema, r) : false)
+        else
+          false
+        end
+      end
+
+      private def is_null_prunes?(rg : RowGroupMeta, schema : Arrow::Schema, col_name : String) : Bool
+        col_idx = schema.index_of?(col_name)
+        return false unless col_idx
+        return true unless schema[col_idx].nullable?
+        if stats = rg.columns[col_idx].statistics
+          if nc = stats.null_count
+            return nc == 0_i64
+          end
+        end
+        false
+      end
+
+      private def is_not_null_prunes?(rg : RowGroupMeta, schema : Arrow::Schema, col_name : String) : Bool
+        col_idx = schema.index_of?(col_name)
+        return false unless col_idx
+        if stats = rg.columns[col_idx].statistics
+          if nc = stats.null_count
+            return rg.num_rows > 0_i64 && nc >= rg.num_rows
+          end
+        end
+        false
+      end
+
+      private def in_list_stats_prunes?(
+        rg : RowGroupMeta,
+        schema : Arrow::Schema,
+        col_name : String,
+        vals : Array(PredicateValue)?,
+        negated : Bool,
+      ) : Bool
+        if negated
+          return false if vals.nil? || vals.empty?
+          vals.any? do |v|
+            !v.nil? && compare_stats_prunes?(rg, schema, col_name, v, PredicateOp::Neq)
+          end
+        else
+          return true if vals.nil? || vals.empty?
+          vals.all? do |v|
+            v.nil? || compare_stats_prunes?(rg, schema, col_name, v, PredicateOp::Eq)
+          end
         end
       end
 
@@ -2144,77 +2156,68 @@ module Arrow
         val : PredicateValue,
         op : PredicateOp,
       ) : Bool
+        return false if val.nil?
         col_idx = schema.index_of?(col_name)
         return false unless col_idx
         stats = rg.columns[col_idx].statistics
         return false unless stats
+
+        nc = stats.null_count || 0_i64
+        return true if rg.num_rows > 0_i64 && nc >= rg.num_rows
+
         min_b = stats.min_value
         max_b = stats.max_value
         return false unless min_b && max_b
 
         dt = schema[col_idx].data_type
+        # Parquet statistics omit NaN without recording nan_count; stay conservative for `!=` on floats.
+        return false if op.neq? && (dt.kind.float32? || dt.kind.float64?)
+
+        rg_min = decode_stat_value(min_b, dt)
+        rg_max = decode_stat_value(max_b, dt)
+        return false if rg_min.nil? || rg_max.nil?
+
+        Arrow::Stats::Pruner.can_prune_bounds?(
+          op,
+          val,
+          rg_min,
+          rg_max,
+          null_count: nc,
+          row_count: rg.num_rows,
+        )
+      end
+
+      private def decode_stat_value(bytes : Bytes, dt : Arrow::DataType) : PredicateValue
         case dt.kind
         when .int64?, .timestamp?, .duration?
-          return false if min_b.size < 8 || max_b.size < 8
-          rg_min = IO::ByteFormat::LittleEndian.decode(Int64, min_b)
-          rg_max = IO::ByteFormat::LittleEndian.decode(Int64, max_b)
-          iv = to_i64?(val)
-          return false unless iv
-          prune_range?(rg_min, rg_max, iv, op)
+          return nil if bytes.size < 8
+          IO::ByteFormat::LittleEndian.decode(Int64, bytes)
         when .uint64?
-          return false if min_b.size < 8 || max_b.size < 8
-          rg_min = IO::ByteFormat::LittleEndian.decode(UInt64, min_b)
-          rg_max = IO::ByteFormat::LittleEndian.decode(UInt64, max_b)
-          uv = to_u64?(val)
-          return false unless uv
-          prune_range?(rg_min, rg_max, uv, op)
+          return nil if bytes.size < 8
+          IO::ByteFormat::LittleEndian.decode(UInt64, bytes)
         when .int8?, .int16?, .int32?, .date32?
-          return false if min_b.size < 4 || max_b.size < 4
-          rg_min = IO::ByteFormat::LittleEndian.decode(Int32, min_b).to_i64
-          rg_max = IO::ByteFormat::LittleEndian.decode(Int32, max_b).to_i64
-          iv = to_i64?(val)
-          return false unless iv
-          prune_range?(rg_min, rg_max, iv, op)
+          return nil if bytes.size < 4
+          IO::ByteFormat::LittleEndian.decode(Int32, bytes)
         when .uint8?, .uint16?, .uint32?
-          return false if min_b.size < 4 || max_b.size < 4
-          rg_min = IO::ByteFormat::LittleEndian.decode(UInt32, min_b).to_u64
-          rg_max = IO::ByteFormat::LittleEndian.decode(UInt32, max_b).to_u64
-          uv = to_u64?(val)
-          return false unless uv
-          prune_range?(rg_min, rg_max, uv, op)
+          return nil if bytes.size < 4
+          IO::ByteFormat::LittleEndian.decode(UInt32, bytes)
         when .float32?
-          return false if min_b.size < 4 || max_b.size < 4
-          rg_min = IO::ByteFormat::LittleEndian.decode(Float32, min_b).to_f64
-          rg_max = IO::ByteFormat::LittleEndian.decode(Float32, max_b).to_f64
-          return false if rg_min.nan? || rg_max.nan?
-          fv = to_f64?(val)
-          return false unless fv
-          return false if fv.nan?
-          prune_range?(rg_min, rg_max, fv, op)
+          return nil if bytes.size < 4
+          v = IO::ByteFormat::LittleEndian.decode(Float32, bytes)
+          v.nan? ? nil : v
         when .float64?
-          return false if min_b.size < 8 || max_b.size < 8
-          rg_min = IO::ByteFormat::LittleEndian.decode(Float64, min_b)
-          rg_max = IO::ByteFormat::LittleEndian.decode(Float64, max_b)
-          return false if rg_min.nan? || rg_max.nan?
-          fv = to_f64?(val)
-          return false unless fv
-          return false if fv.nan?
-          prune_range?(rg_min, rg_max, fv, op)
+          return nil if bytes.size < 8
+          v = IO::ByteFormat::LittleEndian.decode(Float64, bytes)
+          v.nan? ? nil : v
         when .boolean?
-          return false if min_b.empty? || max_b.empty?
-          rg_min = min_b[0] != 0_u8 ? 1 : 0
-          rg_max = max_b[0] != 0_u8 ? 1 : 0
-          bval = val.as?(Bool)
-          return false if bval.nil?
-          prune_range?(rg_min, rg_max, bval ? 1 : 0, op)
+          return nil if bytes.empty?
+          bytes[0] != 0_u8
         when .utf8_view?
-          rg_min = String.new(min_b)
-          rg_max = String.new(max_b)
-          sval = val.as?(String)
-          return false unless sval
-          prune_range?(rg_min, rg_max, sval, op)
+          String.new(bytes)
+        when .binary_view?
+          bytes
         else
-          false
+          nil
         end
       end
 
@@ -2228,9 +2231,8 @@ module Arrow
         when .and?
           l = pred.left
           r = pred.right
-          return false unless l && r
-          bloom_filter_prunes_rg?(rg, schema, l, &bloom_loader) ||
-            bloom_filter_prunes_rg?(rg, schema, r, &bloom_loader)
+          (l ? bloom_filter_prunes_rg?(rg, schema, l, &bloom_loader) : false) ||
+            (r ? bloom_filter_prunes_rg?(rg, schema, r, &bloom_loader) : false)
         when .or?
           l = pred.left
           r = pred.right
@@ -2240,36 +2242,98 @@ module Arrow
           return false unless left_pruned
           predicate_prunes_rg?(rg, schema, r) ||
             bloom_filter_prunes_rg?(rg, schema, r, &bloom_loader)
+        when .not?
+          inner = pred.left || return false
+          bloom_not_prunes_rg?(rg, schema, inner, &bloom_loader)
         when .compare?
           return false unless pred.op.eq?
           val = pred.value
           return false if val.nil?
-          col_idx = schema.index_of?(pred.column)
-          return false unless col_idx
-          col_meta = rg.columns[col_idx]
-          return false unless col_meta.bloom_filter_offset
-
-          sbbf = yield col_idx
-          return false unless sbbf
-
-          dt = schema[col_idx].data_type
-          !bloom_might_contain?(sbbf, val, dt)
+          bloom_eq_prunes?(rg, schema, pred.column, val, &bloom_loader)
         when .in_list?
-          vals = pred.values
-          return false if vals.nil? || vals.empty?
-          col_idx = schema.index_of?(pred.column)
-          return false unless col_idx
-          col_meta = rg.columns[col_idx]
-          return false unless col_meta.bloom_filter_offset
-
-          sbbf = yield col_idx
-          return false unless sbbf
-
-          dt = schema[col_idx].data_type
-          vals.none? { |v| bloom_might_contain?(sbbf, v, dt) }
+          return false if pred.negated?
+          bloom_in_list_prunes?(rg, schema, pred.column, pred.values, &bloom_loader)
         else
           false
         end
+      end
+
+      private def bloom_not_prunes_rg?(
+        rg : RowGroupMeta,
+        schema : Arrow::Schema,
+        inner : RowGroupPredicate,
+        &bloom_loader : Int32 -> SplitBlockBloomFilter?
+      ) : Bool
+        case inner.kind
+        when .not?
+          inner_left = inner.left || return false
+          bloom_filter_prunes_rg?(rg, schema, inner_left, &bloom_loader)
+        when .compare?
+          return false unless inner.op.neq?
+          val = inner.value
+          return false if val.nil?
+          bloom_eq_prunes?(rg, schema, inner.column, val, &bloom_loader)
+        when .in_list?
+          return false unless inner.negated?
+          bloom_in_list_prunes?(rg, schema, inner.column, inner.values, &bloom_loader)
+        when .or?
+          # NOT (a OR b) <=> (NOT a) AND (NOT b) -> prune if either prunes
+          l = inner.left
+          r = inner.right
+          (l ? bloom_not_prunes_rg?(rg, schema, l, &bloom_loader) : false) ||
+            (r ? bloom_not_prunes_rg?(rg, schema, r, &bloom_loader) : false)
+        when .and?
+          # NOT (a AND b) <=> (NOT a) OR (NOT b) -> prune iff both prune
+          l = inner.left
+          r = inner.right
+          return false unless l && r
+          left_pruned = predicate_not_prunes_rg?(rg, schema, l) ||
+                        bloom_not_prunes_rg?(rg, schema, l, &bloom_loader)
+          return false unless left_pruned
+          predicate_not_prunes_rg?(rg, schema, r) ||
+            bloom_not_prunes_rg?(rg, schema, r, &bloom_loader)
+        else
+          false
+        end
+      end
+
+      private def bloom_eq_prunes?(
+        rg : RowGroupMeta,
+        schema : Arrow::Schema,
+        col_name : String,
+        val : PredicateValue,
+        &bloom_loader : Int32 -> SplitBlockBloomFilter?
+      ) : Bool
+        col_idx = schema.index_of?(col_name)
+        return false unless col_idx
+        col_meta = rg.columns[col_idx]
+        return false unless col_meta.bloom_filter_offset
+
+        sbbf = yield col_idx
+        return false unless sbbf
+
+        dt = schema[col_idx].data_type
+        !bloom_might_contain?(sbbf, val, dt)
+      end
+
+      private def bloom_in_list_prunes?(
+        rg : RowGroupMeta,
+        schema : Arrow::Schema,
+        col_name : String,
+        vals : Array(PredicateValue)?,
+        &bloom_loader : Int32 -> SplitBlockBloomFilter?
+      ) : Bool
+        return false if vals.nil? || vals.empty?
+        col_idx = schema.index_of?(col_name)
+        return false unless col_idx
+        col_meta = rg.columns[col_idx]
+        return false unless col_meta.bloom_filter_offset
+
+        sbbf = yield col_idx
+        return false unless sbbf
+
+        dt = schema[col_idx].data_type
+        vals.none? { |v| !v.nil? && bloom_might_contain?(sbbf, v, dt) }
       end
 
       # Probes `sbbf` using the exact Parquet physical-type XXH64 hash of `val`
@@ -2280,6 +2344,7 @@ module Arrow
         val : PredicateValue,
         dt : Arrow::DataType,
       ) : Bool
+        return false if val.nil?
         case dt.kind
         when .int64?, .timestamp?, .duration?
           iv = to_i64?(val)
@@ -2347,6 +2412,7 @@ module Arrow
         when UInt16 then val.to_i64
         when UInt32 then val.to_i64
         when UInt64 then val <= Int64::MAX.to_u64 ? val.to_i64 : nil
+        when Int128 then (val >= Int64::MIN.to_i128 && val <= Int64::MAX.to_i128) ? val.to_i64 : nil
         else             nil
         end
       end
@@ -2361,6 +2427,7 @@ module Arrow
         when Int16  then val >= 0 ? val.to_u64 : nil
         when Int32  then val >= 0 ? val.to_u64 : nil
         when Int64  then val >= 0 ? val.to_u64 : nil
+        when Int128 then (val >= 0_i128 && val <= UInt64::MAX.to_i128) ? val.to_u64 : nil
         else             nil
         end
       end
@@ -2377,18 +2444,8 @@ module Arrow
         when UInt16  then val.to_f64
         when UInt32  then val.to_f64
         when UInt64  then val.to_f64
+        when Int128  then val.to_f64
         else              nil
-        end
-      end
-
-      private def prune_range?(rg_min, rg_max, val, op : PredicateOp) : Bool
-        case op
-        when .eq?  then val < rg_min || val > rg_max
-        when .lt?  then rg_min >= val
-        when .lte? then rg_min > val
-        when .gt?  then rg_max <= val
-        when .gte? then rg_max < val
-        else            false
         end
       end
     end
@@ -2990,7 +3047,7 @@ module Arrow
         property header_io : IO::Memory
         property comp_buf : Bytes
         property snappy_ht : Slice(UInt16)?
-        property zstd_cctx : LibParquetZstd::CCtx?
+        property zstd_cctx : ::LibZstd::CCtx?
         @values_io : IO::Memory?
 
         def self.acquire(use_zstd : Bool) : Scratch
@@ -3669,7 +3726,7 @@ module Arrow
           return read_metadata_from_bytes(raw)
         end
         read_metadata(store, path)
-      rescue ::ObjectStore::NotFoundError | File::NotFoundError
+      rescue ::ObjectStore::NotFoundError | ::File::NotFoundError
         nil
       end
 
@@ -3682,7 +3739,7 @@ module Arrow
         property comp_buf : Bytes = Bytes.empty
         property decomp_buf : Bytes = Bytes.empty
         property dict_idx_buf : Slice(UInt32) = Slice(UInt32).empty
-        property zstd_dctx : LibParquetZstd::DCtx? = nil
+        property zstd_dctx : ::LibZstd::DCtx? = nil
 
         def self.acquire : Scratch
           @@pool_mutex.synchronize { @@pool.pop? } || new
@@ -4222,15 +4279,14 @@ module Arrow
               end
               if pruned
                 metrics.try do |m|
-                  m.row_groups_pruned += 1
-                  m.bloom_pruned += 1 if via_bloom
+                  m.record_row_group_pruned
+                  m.record_bloom_pruned if via_bloom
                 end
                 next
               end
             end
 
             batch = read_row_group(io, meta, rg_idx, projection, pool, sc, full_schema)
-            metrics.try { |m| m.row_groups_read += 1 }
             if limit
               rem = (limit - emitted).to_i32
               if batch.row_count > rem
@@ -4240,6 +4296,10 @@ module Arrow
               end
             end
             emitted += batch.row_count.to_i64
+            metrics.try do |m|
+              m.record_row_group_read
+              m.record_rows_read(batch.row_count)
+            end
             batches << batch
           end
           batches
@@ -4279,8 +4339,8 @@ module Arrow
             end
             if pruned
               metrics.try do |m|
-                m.row_groups_pruned += 1
-                m.bloom_pruned += 1 if via_bloom
+                m.record_row_group_pruned
+                m.record_bloom_pruned if via_bloom
               end
               next
             end
@@ -4298,7 +4358,6 @@ module Arrow
           surviving.each do |rg_idx|
             break if limit && emitted >= limit
             batch = read_row_group(io, meta, rg_idx, projection, pool, sc, full_schema)
-            metrics.try { |m| m.row_groups_read += 1 }
             if limit
               rem = (limit - emitted).to_i32
               if batch.row_count > rem
@@ -4308,6 +4367,10 @@ module Arrow
               end
             end
             emitted += batch.row_count.to_i64
+            metrics.try do |m|
+              m.record_row_group_read
+              m.record_rows_read(batch.row_count)
+            end
             batches << batch
           end
           batches

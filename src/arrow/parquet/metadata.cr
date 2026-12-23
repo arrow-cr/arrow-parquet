@@ -1,5 +1,6 @@
 require "./thrift"
 require "arrow-array"
+require "arrow-file"
 
 module Arrow
   module Parquet
@@ -563,6 +564,8 @@ module Arrow
     end
 
     struct FileMetaData
+      include Arrow::File::Metadata
+
       property version : Int32
       property schema_elements : Array(SchemaElement)
       property num_rows : Int64
@@ -576,6 +579,18 @@ module Arrow
         @version : Int32 = 1,
         @created_by : String = "arrow-parquet #{VERSION}",
       )
+      end
+
+      def schema : Arrow::Schema
+        to_arrow_schema
+      end
+
+      def row_count : Int64
+        @num_rows
+      end
+
+      def row_group_count : Int32
+        @row_groups.size
       end
 
       def to_arrow_schema : Arrow::Schema
