@@ -19,7 +19,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-parquet:
     github: arrow-cr/arrow-parquet
-    branch: main
+    version: ~> 1.0.0
 ```
 
 **Native prerequisites:**
