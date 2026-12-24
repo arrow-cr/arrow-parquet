@@ -7,9 +7,33 @@ module Arrow
     # groups one at a time, honoring projection, predicates, cancellation,
     # and read metrics. Wrap in `Arrow::File::LimitedBatchStream` to apply
     # row limits and post-slice row accounting.
+    #
+    # ```
+    # meta = Arrow::Parquet::Reader.read_metadata(io)
+    # stream = Arrow::Parquet::RowGroupBatchStream.new(
+    #   io: io,
+    #   meta: meta,
+    #   full_schema: meta.to_arrow_schema,
+    #   projection: [0],
+    #   predicates: [Arrow::Predicate.gte("id", 10_i64)],
+    #   pool: pool,
+    # )
+    # begin
+    #   while batch = stream.next_batch
+    #     begin
+    #       batch.row_count
+    #     ensure
+    #       batch.release
+    #     end
+    #   end
+    # ensure
+    #   stream.close
+    # end
+    # ```
     class RowGroupBatchStream
       include Arrow::BatchStream
 
+      # Projected output `Arrow::Schema` produced by `#next_batch`.
       getter schema : Arrow::Schema
 
       @io : IO
@@ -27,6 +51,9 @@ module Arrow
       @scratch : Reader::Scratch? = nil
       @closed : Bool = false
 
+      # Creates a lazy row-group stream over `io` using decoded footer `meta`
+      # and `full_schema`, with optional column `projection`, row-group
+      # `predicates`, `pool`, `cancellation`, `metrics`, and `bloom_cache`.
       def initialize(
         @io : IO,
         @meta : FileMetaData,
@@ -48,6 +75,9 @@ module Arrow
         @scratch = Reader::Scratch.acquire
       end
 
+      # Decodes and returns the next surviving row group as an `Arrow::RecordBatch`,
+      # or `nil` when all row groups have been consumed or the stream is closed.
+      # Caller owns the returned batch and must call `#release` on it.
       def next_batch : Arrow::RecordBatch?
         return nil if @closed
 
@@ -88,6 +118,8 @@ module Arrow
         nil
       end
 
+      # Marks the stream closed and returns any pooled decompression scratch
+      # buffers to the internal pool.
       def close : Nil
         return if @closed
         @closed = true
@@ -120,27 +152,37 @@ module Arrow
     class Format
       include Arrow::File::Format
 
+      # Default `WriterOptions` used by `#write_batches` and `#write_stream`.
       getter writer_options : WriterOptions
+
+      # `Arrow::MemoryPool` used for temporary allocations during writes.
       getter pool : Arrow::MemoryPool
 
+      # Creates a Parquet format handler with the given default `writer_options`
+      # and memory `pool`.
       def initialize(
         @writer_options : WriterOptions = WriterOptions.new,
         @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       )
       end
 
+      # Returns the canonical format name (`"parquet"`).
       def name : String
         "parquet"
       end
 
+      # Returns the supported file extensions (`[".parquet"]`).
       def file_extensions : Array(String)
         [".parquet"]
       end
 
+      # Reads and returns Parquet footer metadata from `io` as an `Arrow::File::Metadata`.
       def read_metadata(io : IO) : Arrow::File::Metadata
         Reader.read_metadata(io)
       end
 
+      # Opens a streaming `Arrow::BatchStream` over Parquet data in `io`,
+      # honoring projection, predicates, row limit, cancellation, and metrics in `options`.
       def open_stream(io : IO, options : Arrow::File::ReadOptions = Arrow::File::ReadOptions.new) : Arrow::BatchStream
         options.cancellation.try(&.check!)
         meta = Reader.read_metadata(io)
@@ -168,10 +210,13 @@ module Arrow
         )
       end
 
+      # Writes in-memory `batches` with `schema` to `io` using `#writer_options`.
       def write_batches(io : IO, schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : Nil
         Writer.write_batches(batches, schema, io, @pool, @writer_options)
       end
 
+      # Streams batches from `stream` into `io` using `#writer_options`, returning
+      # total rows written.
       def write_stream(io : IO, stream : Arrow::BatchStream) : Int64
         Writer.write_stream(stream, io, @pool, @writer_options)
       end

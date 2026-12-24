@@ -2,8 +2,7 @@ require "arrow-array"
 
 module Arrow
   module Parquet
-    # Apache Thrift Compact Protocol (`TCompactProtocol`) encoder/decoder
-    # used by the Apache Parquet file footer (`FileMetaData`) and page headers.
+    # :nodoc:
     module Thrift
       # Compact protocol wire types
       STOP          =  0_u8
@@ -289,6 +288,7 @@ module Arrow
       end
     end
 
+    # :nodoc:
     alias ThriftCompact = Thrift
   end
 end

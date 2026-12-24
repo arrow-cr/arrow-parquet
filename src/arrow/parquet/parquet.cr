@@ -656,10 +656,28 @@ module Arrow
       end
     end
 
-    # PLAIN encoding/decoding + column min/max statistics computation.
+    # PLAIN encoding/decoding and column min/max statistics computation.
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # col = Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64], pool: pool)
+    # io = IO::Memory.new
+    # begin
+    #   stats = Arrow::Parquet::PlainCodec.encode_column(col, io)
+    #   stats.null_count # => 0_i64
+    #   io.rewind
+    #   decoded = Arrow::Parquet::PlainCodec.decode_column(io, Arrow::DataType.int64, 3, nil, pool)
+    #   decoded.as(Arrow::Int64Array).to_a # => [10_i64, 20_i64, 30_i64]
+    #   decoded.release
+    # ensure
+    #   col.release
+    # end
+    # ```
     module PlainCodec
       extend self
 
+      # Encodes all non-null values of `col` into `io` using Parquet PLAIN encoding
+      # and returns the computed `ColumnStatistics` (min, max, and null count).
       def encode_column(col : Arrow::ColumnArray, io : IO) : ColumnStatistics
         len = col.length
         null_c = col.null_count.to_i64
@@ -857,6 +875,9 @@ module Arrow
         end
       end
 
+      # Decodes `num_values` PLAIN-encoded values of Arrow data type `dt` from `io`
+      # using the optional `validity` bitmap (taking ownership of `validity`) and
+      # allocates output buffers from `pool`.
       def decode_column(
         io : IO,
         dt : Arrow::DataType,
@@ -1500,6 +1521,8 @@ module Arrow
         {% end %}
       end
 
+      # Computes min/max `ColumnStatistics` over a non-null `Arrow::PrimitiveArray(T)`,
+      # ignoring IEEE-754 `NaN` values for floating-point arrays.
       def compute_prim_stats(
         col : Arrow::PrimitiveArray(T),
         type : T.class,
@@ -1749,6 +1772,7 @@ module Arrow
         end
       end
 
+      # Encodes a fixed-width scalar value `v` as little-endian bytes for Parquet statistics.
       def encode_scalar_bytes(v : T) : Bytes forall T
         b = Bytes.new(sizeof(T))
         IO::ByteFormat::LittleEndian.encode(v, b)
@@ -1762,15 +1786,30 @@ module Arrow
       end
     end
 
+    # Alias for `Arrow::PredicateOp` comparison operators used in row-group pruning.
     alias PredicateOp = Arrow::PredicateOp
+    # Alias for `Arrow::PredicateValue` scalar literal values used in row-group pruning.
     alias PredicateValue = Arrow::PredicateValue
+    # Alias for `Arrow::Predicate` used to prune Parquet row groups.
     alias RowGroupPredicate = Arrow::Predicate
+    # Alias for `Arrow::Stats::ReadMetrics` tracking row-group, Bloom, and row read counters.
     alias ReadMetrics = Arrow::Stats::ReadMetrics
 
     # Evaluates `Arrow::Predicate`s (`RowGroupPredicate`) against Parquet `RowGroupMeta`
     # min/max + null_count statistics (delegating to `Arrow::Stats::Pruner`) and,
     # when present, Apache Parquet Split-Block Bloom Filters to prune entire row
     # groups before reading any column page bytes.
+    #
+    # ```
+    # meta = Arrow::Parquet::Reader.read_metadata(io)
+    # schema = meta.to_arrow_schema
+    # preds = [Arrow::Predicate.gt("price", 250.0)]
+    #
+    # meta.row_groups.each do |rg|
+    #   next if Arrow::Parquet::RowGroupPruner.can_prune?(rg, schema, preds)
+    #   # Row group may contain matching rows
+    # end
+    # ```
     module RowGroupPruner
       extend self
 
@@ -2162,12 +2201,30 @@ module Arrow
     # to `Arrow::DictionaryEncoder` and returning `{dict_plain_bytes, dict_count,
     # indices, stats}`, or `nil` when dictionary encoding falls back to PLAIN
     # (Boolean, List, all-null, > 1 MiB dictionary page, or high cardinality).
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # col = Arrow::Utf8ViewArray.from_values(["alpha", "beta", "alpha"], pool: pool)
+    # begin
+    #   if encoded = Arrow::Parquet::DictionaryEncoder.encode_column(col, pool)
+    #     dict_bytes, dict_count, indices, stats = encoded
+    #     bw = Arrow::Parquet::DictionaryEncoder.bit_width_for_count(dict_count)
+    #     {dict_count, indices, bw, stats.null_count}
+    #   end
+    # ensure
+    #   col.release
+    # end
+    # ```
     module DictionaryEncoder
       extend self
 
+      # Maximum uncompressed dictionary page size in bytes (1 MiB) before falling back to PLAIN encoding.
       MAX_DICT_BYTES = 1_048_576
-      ABORT_MIN_SEEN =       512
+      # Minimum number of non-null values required before enforcing the high-cardinality abort ratio.
+      ABORT_MIN_SEEN = 512
 
+      # Attempts to dictionary-encode `col`, returning `{dict_plain_bytes, dict_count, indices, stats}`
+      # on success or `nil` when the column should fall back to PLAIN encoding.
       def encode_column(
         col : Arrow::ColumnArray,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -2195,6 +2252,7 @@ module Arrow
         end
       end
 
+      # Returns the minimum bit width needed to encode dictionary indices in `0...dict_count`.
       def bit_width_for_count(dict_count : Int32) : Int32
         return 0 if dict_count <= 1
         max_idx = (dict_count - 1).to_u32
@@ -2408,14 +2466,32 @@ module Arrow
     #
     # Controls page compression, target row-group size, dictionary encoding,
     # DataPage version (`1` or `2`), and optional Split-Block Bloom Filter emission.
+    #
+    # ```
+    # opts = Arrow::Parquet::WriterOptions.new(
+    #   compression: Arrow::Parquet::Compression::Zstd,
+    #   row_group_size: 65_536,
+    #   use_dictionary: true,
+    #   data_page_version: 2,
+    #   bloom_filter_columns: ["trace_id"],
+    #   bloom_filter_fpp: 0.01,
+    # )
+    # ```
     struct WriterOptions
+      # Compression codec applied to data and dictionary pages.
       getter compression : Compression
+      # Maximum number of rows buffered per emitted Parquet row group.
       getter row_group_size : Int32
+      # Whether to attempt dictionary encoding (`RLE_DICTIONARY`) for supported columns.
       getter? use_dictionary : Bool
+      # Parquet data page format version (`1` for `DataPage`, `2` for `DataPageV2`).
       getter data_page_version : Int32
+      # Column names for which Parquet Split-Block Bloom Filters should be written.
       getter bloom_filter_columns : Array(String)
+      # Target false-positive probability for emitted Split-Block Bloom Filters.
       getter bloom_filter_fpp : Float64
 
+      # Creates a `WriterOptions` configuration for Parquet writing.
       def initialize(
         @compression : Compression = Compression::Zstd,
         @row_group_size : Int32 = 65_536,
@@ -2555,6 +2631,12 @@ module Arrow
 
       # Streams batches from `stream` into a Parquet file written to `io`,
       # releasing each consumed batch from `stream` and returning total rows written.
+      #
+      # ```
+      # io = IO::Memory.new
+      # stream = Arrow::ArrayBatchStream.new(schema, [batch])
+      # rows = Arrow::Parquet::Writer.write_stream(stream, io, pool: pool)
+      # ```
       def self.write_stream(
         stream : Arrow::BatchStream,
         io : IO,
@@ -2716,6 +2798,11 @@ module Arrow
       end
 
       # Writes `batches` to an `ObjectStore` at `path` and returns total rows written.
+      #
+      # ```
+      # store = ObjectStore::MemoryObjectStore.new
+      # rows = Arrow::Parquet::Writer.write_to_store(store, "events.parquet", [batch], schema, pool: pool)
+      # ```
       def self.write_to_store(
         store : ::ObjectStore,
         path : String,
@@ -2996,9 +3083,13 @@ module Arrow
     module Reader
       extend self
 
-      MAX_FOOTER_BYTES       = 64 * 1024 * 1024
-      MAX_PAGE_BYTES         = 256 * 1024 * 1024
+      # Maximum allowed Parquet footer size in bytes (64 MiB) to guard against malformed inputs.
+      MAX_FOOTER_BYTES = 64 * 1024 * 1024
+      # Maximum allowed compressed or uncompressed page size in bytes (256 MiB).
+      MAX_PAGE_BYTES = 256 * 1024 * 1024
+      # Maximum allowed Split-Block Bloom Filter section size in bytes (128 MiB + header allowance).
       MAX_BLOOM_FILTER_BYTES = 128 * 1024 * 1024 + 1024
+      # Initial tail read size in bytes (8 KiB) used to fetch the Parquet footer in a single I/O request.
       FOOTER_TAIL_READ_BYTES = 8_192_i64
 
       # Reads and decodes the Parquet `FileMetaData` footer from `io` using a
@@ -3269,6 +3360,10 @@ module Arrow
         end
       end
 
+      # Decodes a single column `chunk` described by `field` from `io` into an
+      # `Arrow::ColumnArray` allocated from `pool`, handling `DictionaryPage`,
+      # `DataPage` (V1), and `DataPageV2` pages. Caller owns the returned array
+      # and must call `#release` on it.
       def read_column_chunk(
         io : IO,
         chunk : ColumnChunkMeta,
@@ -3538,6 +3633,16 @@ module Arrow
 
       # Reads a single row group (`rg_idx`) from `io` into an `Arrow::RecordBatch`,
       # decoding only the columns specified by `projection` (all columns if `nil`).
+      #
+      # ```
+      # meta = Arrow::Parquet::Reader.read_metadata(io)
+      # batch = Arrow::Parquet::Reader.read_row_group(io, meta, 0, projection: [0], pool: pool)
+      # begin
+      #   batch.row_count
+      # ensure
+      #   batch.release
+      # end
+      # ```
       def read_row_group(
         io : IO,
         meta : FileMetaData,
@@ -3677,7 +3782,9 @@ module Arrow
       end
     end
 
+    # Backwards-compatible alias for `Arrow::Parquet::Writer`.
     alias ParquetWriter = Writer
+    # Backwards-compatible alias for `Arrow::Parquet::Reader`.
     alias ParquetReader = Reader
   end
 end

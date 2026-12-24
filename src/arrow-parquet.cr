@@ -7,6 +7,7 @@ require "object-store"
 require "snappy"
 require "zstd"
 
+# Apache Arrow for Crystal namespace.
 module Arrow
   # Apache Parquet 1.0/2.0 columnar file reader, writer, metadata codec, and
   # `Arrow::File::Format` implementation for Crystal Arrow.
@@ -39,6 +40,7 @@ module Arrow
   # end
   # ```
   module Parquet
+    # Semantic version of the `arrow-parquet` shard.
     VERSION = "0.1.0"
 
     # Alias for `Arrow::Stats::Hasher` (XXH64 with seed 0 per Parquet SBBF spec).

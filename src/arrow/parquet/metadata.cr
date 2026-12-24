@@ -4,6 +4,7 @@ require "arrow-file"
 
 module Arrow
   module Parquet
+    # :nodoc:
     MAGIC = "PAR1".to_slice
 
     # Parquet physical types (parquet.thrift `enum Type`)
@@ -88,12 +89,23 @@ module Arrow
     end
 
     # Apache Parquet `BloomFilterHeader` Thrift struct stored immediately before the raw SBBF bitset.
+    #
+    # ```
+    # header = Arrow::Parquet::BloomFilterHeader.new(32)
+    # header.num_bytes  # => 32
+    # header.supported? # => true
+    # ```
     struct BloomFilterHeader
+      # Byte size of the raw Bloom filter bitset following this header.
       property num_bytes : Int32
+      # Bloom filter algorithm variant (e.g. `BloomFilterAlgorithm::SplitBlock`).
       property algorithm : BloomFilterAlgorithm
+      # Hash function variant used for filter probes (e.g. `BloomFilterHash::XxHash`).
       property hash : BloomFilterHash
+      # Compression applied to the bitset bytes (e.g. `BloomFilterCompression::Uncompressed`).
       property compression : BloomFilterCompression
 
+      # Creates a `BloomFilterHeader` describing a bitset of `num_bytes` bytes.
       def initialize(
         @num_bytes : Int32,
         @algorithm : BloomFilterAlgorithm = BloomFilterAlgorithm::SplitBlock,
@@ -102,10 +114,13 @@ module Arrow
       )
       end
 
+      # Returns `true` if this header uses the supported Parquet SBBF format
+      # (`SplitBlock` + `XxHash` + `Uncompressed`).
       def supported? : Bool
         @algorithm.split_block? && @hash.xx_hash? && @compression.uncompressed?
       end
 
+      # :nodoc:
       def write_thrift(w : Thrift::Writer) : Nil
         w.write_struct_begin
         w.write_i32_field(1_i16, @num_bytes)
@@ -127,6 +142,7 @@ module Arrow
         w.write_struct_end
       end
 
+      # :nodoc:
       def self.read_thrift(r : Thrift::Reader) : BloomFilterHeader
         num_bytes = 0
         alg = BloomFilterAlgorithm::Unknown
@@ -161,14 +177,31 @@ module Arrow
     end
 
     # Per-column-chunk min/max values and null count (`parquet.thrift` `struct Statistics`).
+    #
+    # Min/max bounds are stored as raw Parquet PLAIN-encoded little-endian bytes
+    # matching the column's physical type.
+    #
+    # ```
+    # meta = Arrow::Parquet::Reader.read_metadata(io)
+    # if stats = meta.row_groups[0].columns[0].statistics
+    #   stats.null_count
+    #   stats.min_value
+    #   stats.max_value
+    # end
+    # ```
     struct ColumnStatistics
+      # PLAIN-encoded minimum non-null value in the column chunk, if present.
       property min_value : Bytes?
+      # PLAIN-encoded maximum non-null value in the column chunk, if present.
       property max_value : Bytes?
+      # Number of null values in the column chunk, if recorded.
       property null_count : Int64?
 
+      # Creates a `ColumnStatistics` instance with optional `min_value`, `max_value`, and `null_count`.
       def initialize(@min_value : Bytes? = nil, @max_value : Bytes? = nil, @null_count : Int64? = nil)
       end
 
+      # :nodoc:
       def write_thrift(w : Thrift::Writer) : Nil
         w.write_struct_begin
         w.write_i64_field(3_i16, @null_count.not_nil!) if @null_count
@@ -181,6 +214,7 @@ module Arrow
         w.write_struct_end
       end
 
+      # :nodoc:
       def self.read_thrift(r : Thrift::Reader) : ColumnStatistics
         min_v : Bytes? = nil
         max_v : Bytes? = nil
@@ -207,20 +241,41 @@ module Arrow
     #
     # Element 0 of `FileMetaData#schema_elements` is the root message group;
     # subsequent elements describe leaf columns with physical, converted, and logical types.
+    #
+    # ```
+    # field = Arrow::Field.new("tag", Arrow::DataType.utf8_view, nullable: true)
+    # elem = Arrow::Parquet::SchemaElement.from_arrow_field(field)
+    # elem.physical_type  # => Arrow::Parquet::PhysicalType::ByteArray
+    # elem.converted_type # => Arrow::Parquet::ConvertedType::Utf8
+    # elem.to_arrow_field # => Arrow::Field("tag", Utf8View, nullable: true)
+    # ```
     struct SchemaElement
+      # Physical storage type for leaf columns, or `nil` for group nodes.
       property physical_type : PhysicalType?
+      # Field repetition (`Required`, `Optional`, or `Repeated`), or `nil` for the root group.
       property repetition : Repetition?
+      # Column or group name.
       property name : String
+      # Number of immediate child elements for group nodes, or `nil` for leaf columns.
       property num_children : Int32?
+      # Legacy Parquet `ConvertedType` logical annotation, if present.
       property converted_type : ConvertedType?
+      # Whether this element represents a nanosecond-precision Parquet `TimestampType`.
       property is_timestamp_nanos : Bool
+      # Whether a Parquet `TimestampType` is adjusted to UTC (`isAdjustedToUTC`).
       property is_timestamp_utc : Bool
+      # Whether a Parquet v2 `LogicalType::StringType` annotation is present.
       property logical_string : Bool
+      # Whether a Parquet v2 `LogicalType::DateType` annotation is present.
       property logical_date : Bool
+      # Time unit from a Parquet v2 `LogicalType::TimestampType` annotation, if present.
       property logical_ts_unit : Arrow::TimeUnit?
+      # Bit width (`8`, `16`, `32`, or `64`) from a Parquet v2 `LogicalType::IntType`, if present.
       property logical_int_width : Int8?
+      # Signedness flag from a Parquet v2 `LogicalType::IntType`, if present.
       property logical_int_signed : Bool?
 
+      # Creates a `SchemaElement` with the given `name` and optional physical/logical metadata.
       def initialize(
         @name : String,
         @physical_type : PhysicalType? = nil,
@@ -237,6 +292,7 @@ module Arrow
       )
       end
 
+      # :nodoc:
       def write_thrift(w : Thrift::Writer) : Nil
         w.write_struct_begin
         w.write_i32_field(1_i16, @physical_type.not_nil!.value) if @physical_type
@@ -259,6 +315,7 @@ module Arrow
         w.write_struct_end
       end
 
+      # :nodoc:
       def self.read_thrift(r : Thrift::Reader) : SchemaElement
         name = ""
         pt : PhysicalType? = nil
@@ -334,6 +391,8 @@ module Arrow
         )
       end
 
+      # Converts this leaf `SchemaElement` into its corresponding `Arrow::Field`,
+      # honoring Parquet v2 `LogicalType`, legacy `ConvertedType`, and physical types.
       def to_arrow_field : Arrow::Field
         nullable = @repetition != Repetition::Required
         dt = if @is_timestamp_nanos
@@ -392,6 +451,8 @@ module Arrow
         end
       end
 
+      # Builds a leaf `SchemaElement` matching the given Arrow `field`.
+      # Raises `Arrow::UnsupportedError` if `field.data_type` is not supported by the Parquet writer.
       def self.from_arrow_field(field : Arrow::Field) : SchemaElement
         rep = field.nullable? ? Repetition::Optional : Repetition::Required
         case field.data_type.kind
@@ -425,20 +486,42 @@ module Arrow
     end
 
     # Metadata for a single column chunk within a row group (`parquet.thrift` `ColumnChunk` + `ColumnMetaData`).
+    #
+    # ```
+    # meta = Arrow::Parquet::Reader.read_metadata(io)
+    # chunk = meta.row_groups[0].columns[0]
+    # chunk.path_in_schema # => ["id"]
+    # chunk.codec          # => Arrow::Parquet::Compression::Zstd
+    # chunk.num_values     # => 2_i64
+    # chunk.total_compressed_size
+    # ```
     struct ColumnChunkMeta
+      # Parquet physical storage type of values in this column chunk.
       property physical_type : PhysicalType
+      # Encodings used across pages in this column chunk.
       property encodings : Array(Encoding)
+      # Column path segments within the Parquet schema tree.
       property path_in_schema : Array(String)
+      # Compression codec applied to pages in this column chunk.
       property codec : Compression
+      # Total number of values (including nulls) in this column chunk.
       property num_values : Int64
+      # Total uncompressed byte size of headers and pages in this column chunk.
       property total_uncompressed_size : Int64
+      # Total compressed byte size of headers and pages in this column chunk.
       property total_compressed_size : Int64
+      # Byte offset from the start of the file to the first data page.
       property data_page_offset : Int64
+      # Optional min/max and null-count statistics for this column chunk.
       property statistics : ColumnStatistics?
+      # Optional byte offset from the start of the file to the dictionary page.
       property dictionary_page_offset : Int64?
+      # Optional byte offset from the start of the file to the Split-Block Bloom Filter header.
       property bloom_filter_offset : Int64?
+      # Optional total byte length of the Split-Block Bloom Filter header plus bitset.
       property bloom_filter_length : Int32?
 
+      # Creates a `ColumnChunkMeta` describing a single column chunk in a row group.
       def initialize(
         @physical_type : PhysicalType,
         @encodings : Array(Encoding),
@@ -455,6 +538,7 @@ module Arrow
       )
       end
 
+      # :nodoc:
       def write_thrift(w : Thrift::Writer) : Nil
         # ColumnChunk struct: field 2 = file_offset, field 3 = meta_data
         w.write_struct_begin
@@ -487,6 +571,7 @@ module Arrow
         w.write_struct_end # ColumnChunk
       end
 
+      # :nodoc:
       def self.read_thrift(r : Thrift::Reader) : ColumnChunkMeta
         pt = PhysicalType::Int64
         encs = [] of Encoding
@@ -534,14 +619,27 @@ module Arrow
     end
 
     # Metadata for a Parquet row group (`parquet.thrift` `struct RowGroup`).
+    #
+    # ```
+    # meta = Arrow::Parquet::Reader.read_metadata(io)
+    # rg = meta.row_groups[0]
+    # rg.num_rows
+    # rg.total_byte_size
+    # rg.columns.size
+    # ```
     struct RowGroupMeta
+      # Metadata for each column chunk in this row group, in schema order.
       property columns : Array(ColumnChunkMeta)
+      # Total uncompressed byte size of all column chunks in this row group.
       property total_byte_size : Int64
+      # Number of rows stored in this row group.
       property num_rows : Int64
 
+      # Creates a `RowGroupMeta` for `columns`, `total_byte_size`, and `num_rows`.
       def initialize(@columns : Array(ColumnChunkMeta), @total_byte_size : Int64, @num_rows : Int64)
       end
 
+      # :nodoc:
       def write_thrift(w : Thrift::Writer) : Nil
         w.write_struct_begin
         w.write_list_field_begin(1_i16, Thrift::STRUCT, @columns.size)
@@ -551,6 +649,7 @@ module Arrow
         w.write_struct_end
       end
 
+      # :nodoc:
       def self.read_thrift(r : Thrift::Reader) : RowGroupMeta
         cols = [] of ColumnChunkMeta
         tbs = 0_i64
@@ -573,15 +672,29 @@ module Arrow
 
     # Top-level Parquet file footer (`parquet.thrift` `struct FileMetaData`),
     # implementing `Arrow::File::Metadata`.
+    #
+    # ```
+    # meta = Arrow::Parquet::Reader.read_metadata(io)
+    # meta.schema.column_names # => ["id", "tag"]
+    # meta.row_count           # => 2_i64
+    # meta.row_group_count     # => 1
+    # meta.created_by
+    # ```
     struct FileMetaData
       include Arrow::File::Metadata
 
+      # Parquet format version written to the footer (`1` or `2`).
       property version : Int32
+      # Parquet schema tree elements (element 0 is the root group; elements `1..` are leaf columns).
       property schema_elements : Array(SchemaElement)
+      # Total number of rows across all row groups in the file.
       property num_rows : Int64
+      # Metadata for each row group in the file.
       property row_groups : Array(RowGroupMeta)
+      # Writer application identifier string (e.g. `"arrow-parquet 0.1.0"`).
       property created_by : String
 
+      # Creates a `FileMetaData` footer with `schema_elements`, `num_rows`, and `row_groups`.
       def initialize(
         @schema_elements : Array(SchemaElement),
         @num_rows : Int64,
@@ -591,24 +704,29 @@ module Arrow
       )
       end
 
+      # Returns the decoded `Arrow::Schema` for this Parquet file.
       def schema : Arrow::Schema
         to_arrow_schema
       end
 
+      # Returns the total row count across all row groups.
       def row_count : Int64
         @num_rows
       end
 
+      # Returns the number of row groups in the file.
       def row_group_count : Int32
         @row_groups.size
       end
 
+      # Converts `#schema_elements` into an `Arrow::Schema`.
       def to_arrow_schema : Arrow::Schema
         # Element 0 is the root message group; elements 1..N are leaf columns
         fields = @schema_elements[1..].map(&.to_arrow_field)
         Arrow::Schema.new(fields)
       end
 
+      # :nodoc:
       def write_thrift(w : Thrift::Writer) : Nil
         w.write_struct_begin
         w.write_i32_field(1_i16, @version)
@@ -633,6 +751,7 @@ module Arrow
         w.write_struct_end
       end
 
+      # :nodoc:
       def self.read_thrift(r : Thrift::Reader) : FileMetaData
         ver = 1
         elems = [] of SchemaElement
@@ -661,21 +780,48 @@ module Arrow
 
     # Parquet page header (`parquet.thrift` `struct PageHeader`) supporting
     # `DataPage` (V1), `DictionaryPage`, and `DataPageV2`.
+    #
+    # ```
+    # header = Arrow::Parquet::PageHeader.new(
+    #   uncompressed_page_size: 128,
+    #   compressed_page_size: 64,
+    #   num_values: 16,
+    #   page_type: Arrow::Parquet::PageType::DataPageV2,
+    #   encoding: Arrow::Parquet::Encoding::Plain,
+    #   num_nulls: 2,
+    #   num_rows: 16,
+    #   definition_levels_byte_length: 4,
+    #   is_compressed: true,
+    # )
+    # header.page_type # => Arrow::Parquet::PageType::DataPageV2
+    # ```
     struct PageHeader
+      # Page variant (`DataPage`, `DictionaryPage`, or `DataPageV2`).
       property page_type : PageType
+      # Uncompressed byte size of the page payload (excluding this header).
       property uncompressed_page_size : Int32
+      # Compressed byte size of the page payload (excluding this header).
       property compressed_page_size : Int32
+      # Number of values (including nulls) encoded in this page, or dictionary entries for `DictionaryPage`.
       property num_values : Int32
+      # Value encoding used for this page (e.g. `Encoding::Plain` or `Encoding::RleDictionary`).
       property encoding : Encoding
+      # Encoding used for definition levels in DataPage V1.
       property def_level_encoding : Encoding
+      # Encoding used for repetition levels in DataPage V1.
       property rep_level_encoding : Encoding
-      # DataPageHeaderV2 fields
+      # Number of null values in a `DataPageV2` page.
       property num_nulls : Int32
+      # Number of rows in a `DataPageV2` page.
       property num_rows : Int32
+      # Byte length of the uncompressed RLE definition levels section in `DataPageV2`.
       property definition_levels_byte_length : Int32
+      # Byte length of the uncompressed RLE repetition levels section in `DataPageV2`.
       property repetition_levels_byte_length : Int32
+      # Whether the values section of a `DataPageV2` page is compressed.
       property? is_compressed : Bool
 
+      # Creates a `PageHeader` for a `DataPage`, `DictionaryPage`, or `DataPageV2`.
       def initialize(
         @uncompressed_page_size : Int32,
         @compressed_page_size : Int32,
@@ -692,6 +838,7 @@ module Arrow
       )
       end
 
+      # :nodoc:
       def write_thrift(w : Thrift::Writer) : Nil
         w.write_struct_begin
         w.write_i32_field(1_i16, @page_type.value)
@@ -727,6 +874,7 @@ module Arrow
         w.write_struct_end
       end
 
+      # :nodoc:
       def self.read_thrift(r : Thrift::Reader) : PageHeader
         pt = PageType::DataPage
         uncomp = 0
