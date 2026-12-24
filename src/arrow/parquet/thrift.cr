@@ -20,6 +20,10 @@ module Arrow
       MAP           = 11_u8
       STRUCT        = 12_u8
 
+      # Streaming encoder for Apache Thrift Compact Protocol (`TCompactProtocol`).
+      #
+      # Maintains a nested field-ID delta stack so structs can be written without
+      # intermediate allocations.
       class Writer
         @io : IO
         @last_field_stack = uninitialized StaticArray(Int16, 16)
@@ -135,6 +139,10 @@ module Arrow
         end
       end
 
+      # Streaming decoder for Apache Thrift Compact Protocol (`TCompactProtocol`).
+      #
+      # Maintains a nested field-ID delta stack and supports skipping arbitrary
+      # unknown fields via `#skip` for forward compatibility with other Parquet engines.
       class Reader
         @io : IO
         @last_field_stack = uninitialized StaticArray(Int16, 16)

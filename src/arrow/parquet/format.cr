@@ -98,7 +98,25 @@ module Arrow
       end
     end
 
-    # `Arrow::File::Format` implementation for Apache Parquet files.
+    # `Arrow::File::Format` implementation for Apache Parquet files (`.parquet`).
+    #
+    # ```
+    # registry = Arrow::File::Registry.new
+    # format = Arrow::Parquet::Format.new(
+    #   writer_options: Arrow::Parquet::WriterOptions.new(compression: Arrow::Parquet::Compression::Zstd),
+    # )
+    # registry.register(format)
+    #
+    # io = IO::Memory.new
+    # format.write_batches(io, schema, [batch])
+    # meta = format.read_metadata(io)
+    # batches = format.read_all(io, Arrow::File::ReadOptions.new(projection: [0], limit: 10_i64))
+    # begin
+    #   batches.sum(&.row_count)
+    # ensure
+    #   batches.each(&.release)
+    # end
+    # ```
     class Format
       include Arrow::File::Format
 

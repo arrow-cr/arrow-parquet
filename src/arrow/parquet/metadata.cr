@@ -61,6 +61,7 @@ module Arrow
       Zstd         = 6
     end
 
+    # Parquet page header kinds (`parquet.thrift` `enum PageType`).
     enum PageType : Int32
       DataPage       = 0
       IndexPage      = 1
@@ -159,6 +160,7 @@ module Arrow
       end
     end
 
+    # Per-column-chunk min/max values and null count (`parquet.thrift` `struct Statistics`).
     struct ColumnStatistics
       property min_value : Bytes?
       property max_value : Bytes?
@@ -201,6 +203,10 @@ module Arrow
       end
     end
 
+    # Node in the Parquet Thrift schema tree (`parquet.thrift` `struct SchemaElement`).
+    #
+    # Element 0 of `FileMetaData#schema_elements` is the root message group;
+    # subsequent elements describe leaf columns with physical, converted, and logical types.
     struct SchemaElement
       property physical_type : PhysicalType?
       property repetition : Repetition?
@@ -418,6 +424,7 @@ module Arrow
       end
     end
 
+    # Metadata for a single column chunk within a row group (`parquet.thrift` `ColumnChunk` + `ColumnMetaData`).
     struct ColumnChunkMeta
       property physical_type : PhysicalType
       property encodings : Array(Encoding)
@@ -526,6 +533,7 @@ module Arrow
       end
     end
 
+    # Metadata for a Parquet row group (`parquet.thrift` `struct RowGroup`).
     struct RowGroupMeta
       property columns : Array(ColumnChunkMeta)
       property total_byte_size : Int64
@@ -563,6 +571,8 @@ module Arrow
       end
     end
 
+    # Top-level Parquet file footer (`parquet.thrift` `struct FileMetaData`),
+    # implementing `Arrow::File::Metadata`.
     struct FileMetaData
       include Arrow::File::Metadata
 
@@ -649,6 +659,8 @@ module Arrow
       end
     end
 
+    # Parquet page header (`parquet.thrift` `struct PageHeader`) supporting
+    # `DataPage` (V1), `DictionaryPage`, and `DataPageV2`.
     struct PageHeader
       property page_type : PageType
       property uncompressed_page_size : Int32

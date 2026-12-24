@@ -5,11 +5,11 @@ authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal Apache Parquet 1.0/2.0 columnar file reader and writer (Thrift
-  Compact Protocol, PLAIN & Dictionary encoding, DataPage V1/V2, RLE definition
-  levels, Uncompressed/Snappy/Gzip/Zstd codecs, Split-Block Bloom Filters,
-  row-group min/max & Bloom pruning, and ObjectStore range reads) under
-  `Arrow::Parquet`.
+  Apache Parquet 1.0/2.0 columnar file reader and writer for Crystal Arrow
+  (Thrift Compact Protocol, PLAIN & Dictionary encoding, DataPage V1/V2, RLE
+  definition levels, Uncompressed/Snappy/Gzip/Zstd codecs, Split-Block Bloom
+  Filters, row-group min/max & Bloom pruning, Arrow::File::Format integration,
+  and ObjectStore range reads) under `Arrow::Parquet`.
 
 dependencies:
   arrow-array:

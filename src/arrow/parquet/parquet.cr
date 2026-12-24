@@ -2404,6 +2404,10 @@ module Arrow
       end
     end
 
+    # Configuration options for `Arrow::Parquet::Writer` and `Arrow::Parquet::Format`.
+    #
+    # Controls page compression, target row-group size, dictionary encoding,
+    # DataPage version (`1` or `2`), and optional Split-Block Bloom Filter emission.
     struct WriterOptions
       getter compression : Compression
       getter row_group_size : Int32
@@ -2423,8 +2427,20 @@ module Arrow
       end
     end
 
-    # Spec-compliant Apache Parquet 1.0/2.0 streaming writer with optional Split-Block Bloom Filters.
+    # Spec-compliant Apache Parquet 1.0/2.0 streaming writer with optional
+    # dictionary encoding, DataPage V1/V2, and Split-Block Bloom Filters.
+    #
+    # ```
+    # opts = Arrow::Parquet::WriterOptions.new(
+    #   compression: Arrow::Parquet::Compression::Zstd,
+    #   use_dictionary: true,
+    #   data_page_version: 2,
+    # )
+    # io = IO::Memory.new
+    # rows = Arrow::Parquet::Writer.write_batches([batch], schema, io, pool: pool, options: opts)
+    # ```
     class Writer
+      # :nodoc:
       private class Scratch
         MAX_POOLED_SCRATCH = 16
         MAX_RETAINED_BYTES = 4 * 1024 * 1024
@@ -2537,6 +2553,8 @@ module Arrow
         end
       end
 
+      # Streams batches from `stream` into a Parquet file written to `io`,
+      # releasing each consumed batch from `stream` and returning total rows written.
       def self.write_stream(
         stream : Arrow::BatchStream,
         io : IO,
@@ -2697,6 +2715,7 @@ module Arrow
         total_rows
       end
 
+      # Writes `batches` to an `ObjectStore` at `path` and returns total rows written.
       def self.write_to_store(
         store : ::ObjectStore,
         path : String,
@@ -2956,7 +2975,24 @@ module Arrow
       end
     end
 
-    # Spec-compliant Apache Parquet footer & column-chunk reader.
+    # Spec-compliant Apache Parquet footer & column-chunk reader supporting
+    # tail-range metadata reads, column projection pushdown, min/max & Split-Block
+    # Bloom Filter pruning, and off-GC `Arrow::RecordBatch` decoding.
+    #
+    # ```
+    # meta = Arrow::Parquet::Reader.read_metadata(io)
+    # batches = Arrow::Parquet::Reader.read_all(
+    #   io,
+    #   pool: pool,
+    #   projection: [0, 1],
+    #   predicates: [Arrow::Predicate.gte("id", 10_i64)],
+    # )
+    # begin
+    #   batches.sum(&.row_count)
+    # ensure
+    #   batches.each(&.release)
+    # end
+    # ```
     module Reader
       extend self
 
@@ -2965,6 +3001,8 @@ module Arrow
       MAX_BLOOM_FILTER_BYTES = 128 * 1024 * 1024 + 1024
       FOOTER_TAIL_READ_BYTES = 8_192_i64
 
+      # Reads and decodes the Parquet `FileMetaData` footer from `io` using a
+      # tail read without scanning column data pages.
       def read_metadata(io : IO) : FileMetaData
         # Parquet layout: PAR1 ... [FileMetaData] [4-byte LE footer len] PAR1
         tail, _tail_offset, file_size = Arrow::File::IOUtils.read_tail(io, FOOTER_TAIL_READ_BYTES.to_i32)
@@ -3116,6 +3154,7 @@ module Arrow
         nil
       end
 
+      # :nodoc:
       class Scratch
         MAX_POOLED_SCRATCH = 16
         MAX_RETAINED_BYTES = 8 * 1024 * 1024
