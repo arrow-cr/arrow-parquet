@@ -1,6 +1,5 @@
 name: arrow-parquet
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -36,6 +35,10 @@ dependencies:
   zstd:
     github: compress-cr/zstd
     branch: main
+
+homepage: https://github.com/arrow-cr/arrow-parquet
+repository: https://github.com/arrow-cr/arrow-parquet
+documentation: https://arrow-cr.github.io/arrow-parquet
 
 crystal: '>= 1.22.0'
 license: MIT
