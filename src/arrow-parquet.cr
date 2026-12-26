@@ -41,7 +41,7 @@ module Arrow
   # ```
   module Parquet
     # Semantic version of the `arrow-parquet` shard.
-    VERSION = "1.0.1"
+    VERSION = "1.0.2"
 
     # Alias for `Arrow::Stats::Hasher` (XXH64 with seed 0 per Parquet SBBF spec).
     alias Hasher = Arrow::Stats::Hasher
