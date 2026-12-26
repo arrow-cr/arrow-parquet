@@ -41,7 +41,7 @@ module Arrow
   # ```
   module Parquet
     # Semantic version of the `arrow-parquet` shard.
-    VERSION = "1.0.0"
+    VERSION = "1.0.1"
 
     # Alias for `Arrow::Stats::Hasher` (XXH64 with seed 0 per Parquet SBBF spec).
     alias Hasher = Arrow::Stats::Hasher
@@ -53,7 +53,21 @@ module Arrow
 end
 
 require "./arrow/parquet/thrift"
+require "./arrow/parquet/crypto"
 require "./arrow/parquet/metadata"
+require "./arrow/parquet/arrow_schema"
+require "./arrow/parquet/schema_tree"
+require "./arrow/parquet/decimal"
+require "./arrow/parquet/lz4"
+require "./arrow/parquet/brotli"
 require "./arrow/parquet/codecs"
+require "./arrow/parquet/encodings"
 require "./arrow/parquet/parquet"
+require "./arrow/parquet/page_reader"
+require "./arrow/parquet/sinks"
+require "./arrow/parquet/selective_decoder"
+require "./arrow/parquet/page_index"
+require "./arrow/parquet/column_reader"
+require "./arrow/parquet/nested_reader"
+require "./arrow/parquet/writer"
 require "./arrow/parquet/format"

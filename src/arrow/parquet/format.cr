@@ -50,10 +50,18 @@ module Arrow
       @rg_idx : Int32 = 0
       @scratch : Reader::Scratch? = nil
       @closed : Bool = false
+      @failure : Exception?
 
       # Creates a lazy row-group stream over `io` using decoded footer `meta`
       # and `full_schema`, with optional column `projection`, row-group
-      # `predicates`, `pool`, `cancellation`, `metrics`, and `bloom_cache`.
+      # `predicates`, `pool`, `cancellation`, `metrics`, and `bloom_cache`. The latter
+      # is only used with a `cache_key` that says which file `io` is. A `tree`
+      # from `SchemaTree#project` reads only parts of nested columns, and makes
+      # `projection` refer to its fields.
+      #
+      # With `prune_pages`, rows of pages that cannot match `predicates` according to
+      # the page index of the file are left out, so that a batch may have fewer rows
+      # than its row group.
       def initialize(
         @io : IO,
         @meta : FileMetaData,
@@ -66,19 +74,35 @@ module Arrow
         @bloom_cache : BloomFilterCache? = nil,
         @cache_key : String = "",
         @record_rows : Bool = true,
+        @tree : SchemaTree? = nil,
+        @prune_pages : Bool = true,
       )
+        read_schema = @tree.try(&.to_arrow_schema) || @full_schema
         @schema = if proj = @projection
-                    @full_schema.project(proj)
+                    read_schema.project(proj)
                   else
-                    @full_schema
+                    read_schema
                   end
         @scratch = Reader::Scratch.acquire
       end
 
       # Decodes and returns the next surviving row group as an `Arrow::RecordBatch`,
       # or `nil` when all row groups have been consumed or the stream is closed.
-      # Caller owns the returned batch and must call `#release` on it.
+      # Caller owns the returned batch and must call `#release` on it. After an error,
+      # all further calls raise the same.
       def next_batch : Arrow::RecordBatch?
+        # Going on after an error would leave out rows.
+        @failure.try { |error| raise error }
+        begin
+          read_batch
+        rescue ex
+          @failure = ex
+          close
+          raise ex
+        end
+      end
+
+      private def read_batch : Arrow::RecordBatch?
         return nil if @closed
 
         sc = @scratch || (@scratch = Reader::Scratch.acquire)
@@ -90,11 +114,11 @@ module Arrow
           rg = rgs[idx]
 
           unless @predicates.empty?
-            pruned, via_bloom = RowGroupPruner.prune_row_group(rg, @full_schema, @predicates) do |col_idx|
-              if cache = @bloom_cache
-                cache.fetch(@cache_key, idx, col_idx) { Reader.read_bloom_filter(@io, rg.columns[col_idx]) }
+            pruned, via_bloom = RowGroupPruner.prune_leaves(rg, @full_schema, @predicates) do |chunk, leaf|
+              if (cache = @bloom_cache) && !@cache_key.empty?
+                cache.fetch(@cache_key, idx, leaf) { Reader.read_bloom_filter(@io, chunk) }
               else
-                Reader.read_bloom_filter(@io, rg.columns[col_idx])
+                Reader.read_bloom_filter(@io, chunk)
               end
             end
             if pruned
@@ -106,7 +130,15 @@ module Arrow
             end
           end
 
-          batch = Reader.read_row_group(@io, @meta, idx, @projection, @pool, sc, @full_schema)
+          selection = nil
+          if @prune_pages && !@predicates.empty? && (ranges = RowGroupPruner.row_ranges(@io, rg, @full_schema, @predicates))
+            if ranges.empty?
+              @metrics.try(&.record_row_group_pruned)
+              next
+            end
+            selection = Reader.rows_in(ranges)
+          end
+          batch = Reader.read_row_group(@io, @meta, idx, @projection, @pool, sc, @full_schema, @tree, selection)
           @metrics.try do |m|
             m.record_row_group_read
             m.record_rows_read(batch.row_count) if @record_rows
@@ -158,11 +190,15 @@ module Arrow
       # `Arrow::MemoryPool` used for temporary allocations during writes.
       getter pool : Arrow::MemoryPool
 
+      # Keys of the encrypted files to read.
+      getter decryption : Decryption?
+
       # Creates a Parquet format handler with the given default `writer_options`
-      # and memory `pool`.
+      # and memory `pool`. Reading encrypted files takes a `decryption`.
       def initialize(
         @writer_options : WriterOptions = WriterOptions.new,
         @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        @decryption : Decryption? = nil,
       )
       end
 
@@ -178,14 +214,14 @@ module Arrow
 
       # Reads and returns Parquet footer metadata from `io` as an `Arrow::File::Metadata`.
       def read_metadata(io : IO) : Arrow::File::Metadata
-        Reader.read_metadata(io)
+        Reader.read_metadata(io, @decryption)
       end
 
       # Opens a streaming `Arrow::BatchStream` over Parquet data in `io`,
       # honoring projection, predicates, row limit, cancellation, and metrics in `options`.
       def open_stream(io : IO, options : Arrow::File::ReadOptions = Arrow::File::ReadOptions.new) : Arrow::BatchStream
         options.cancellation.try(&.check!)
-        meta = Reader.read_metadata(io)
+        meta = Reader.read_metadata(io, @decryption)
         full_schema = meta.to_arrow_schema
         if early = preflight_stream(full_schema, options)
           return early

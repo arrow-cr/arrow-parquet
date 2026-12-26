@@ -1031,10 +1031,12 @@ describe Arrow::Parquet do
         rg0.columns[5].dictionary_page_offset.should be_nil
         rg0.columns[6].dictionary_page_offset.should_not be_nil
 
-        # Sound NaN handling on constant float column (f64 has NaN + -0.0/5.0; test constant 5.0 separately too):
-        # f64 min=-0.0, max=5.0 -> > 10.0 prunes, < -1.0 prunes
-        PQ::RowGroupPruner.can_prune?(rg0, schema, [PQ::RowGroupPredicate.gt("f64", 10.0)]).should be_true
-        PQ::RowGroupPruner.can_prune?(rg0, schema, [PQ::RowGroupPredicate.lt("f64", -1.0)]).should be_true
+        # f64 has NaN, which other readers may count as the largest value or not at
+        # all, so there are no bounds.
+        rg0.columns[4].statistics.not_nil!.min_value.should be_nil
+        rg0.columns[4].statistics.not_nil!.max_value.should be_nil
+        rg0.columns[4].statistics.not_nil!.nan_count.should eq(f64_vals.count { |v| v.try(&.nan?) })
+        PQ::RowGroupPruner.can_prune?(rg0, schema, [PQ::RowGroupPredicate.gt("f64", 10.0)]).should be_false
 
         # Constant float column with hidden NaN must NOT prune `!=` or `NOT IN`
         const_schema = Arrow::Schema.new([Arrow::Field.new("x", Arrow::DataType.float64, nullable: false)])
@@ -1051,7 +1053,7 @@ describe Arrow::Parquet do
         PQ::RowGroupPruner.can_prune?(const_meta.row_groups[0], const_schema, [PQ::RowGroupPredicate.neq("x", 5.0)]).should be_false
         PQ::RowGroupPruner.can_prune?(const_meta.row_groups[0], const_schema, [PQ::RowGroupPredicate.not_in_list("x", [5.0] of PQ::PredicateValue)]).should be_false
         PQ::RowGroupPruner.can_prune?(const_meta.row_groups[0], const_schema, [PQ::RowGroupPredicate.eq("x", 5.0).not]).should be_false
-        PQ::RowGroupPruner.can_prune?(const_meta.row_groups[0], const_schema, [PQ::RowGroupPredicate.gt("x", 10.0)]).should be_true
+        PQ::RowGroupPruner.can_prune?(const_meta.row_groups[0], const_schema, [PQ::RowGroupPredicate.gt("x", 10.0)]).should be_false
 
         # Full roundtrip check
         out = PQ::Reader.read_all(IO::Memory.new(raw, writable: false), pool: pool)

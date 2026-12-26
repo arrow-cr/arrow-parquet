@@ -1,14 +1,14 @@
 name: arrow-parquet
-version: 1.0.0
+version: 1.0.1
 authors:
   - Stephen Belanger
 
 description: |
   Apache Parquet 1.0/2.0 columnar file reader and writer for Crystal Arrow
-  (Thrift Compact Protocol, PLAIN & Dictionary encoding, DataPage V1/V2, RLE
-  definition levels, Uncompressed/Snappy/Gzip/Zstd codecs, Split-Block Bloom
-  Filters, row-group min/max & Bloom pruning, Arrow::File::Format integration,
-  and ObjectStore range reads) under `Arrow::Parquet`.
+  (nested columns, all encodings, DataPage V1/V2, page indexes and checksums,
+  Uncompressed/Snappy/Gzip/Zstd/Brotli/LZ4 codecs, Split-Block Bloom Filters,
+  row-group and page pruning, modular encryption, Arrow::File::Format
+  integration, and ObjectStore range reads) under `Arrow::Parquet`.
 
 dependencies:
   arrow-array:

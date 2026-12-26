@@ -109,6 +109,23 @@ module Arrow
           @io.write(bytes) if bytes.size > 0
         end
 
+        def write_byte_value(value : Int8) : Nil
+          @io.write_byte(value.to_u8!)
+        end
+
+        def write_bool_value(value : Bool) : Nil
+          @io.write_byte(value ? BOOLEAN_TRUE : BOOLEAN_FALSE)
+        end
+
+        def write_binary_value(value : Bytes) : Nil
+          write_varint(value.size.to_u64)
+          @io.write(value)
+        end
+
+        def write_i64_value(value : Int64) : Nil
+          write_zigzag_i64(value)
+        end
+
         def write_i32_value(value : Int32) : Nil
           write_zigzag_i32(value)
         end
@@ -128,12 +145,12 @@ module Arrow
         end
 
         def write_zigzag_i32(value : Int32) : Nil
-          zz = ((value.to_u32 << 1) ^ (value >> 31).to_u32).to_u64
+          zz = ((value.to_u32! << 1) ^ (value >> 31).to_u32!).to_u64
           write_varint(zz)
         end
 
         def write_zigzag_i64(value : Int64) : Nil
-          zz = ((value.to_u64 << 1) ^ (value >> 63).to_u64)
+          zz = ((value.to_u64! << 1) ^ (value >> 63).to_u64!)
           write_varint(zz)
         end
       end
@@ -143,6 +160,12 @@ module Arrow
       # Maintains a nested field-ID delta stack and supports skipping arbitrary
       # unknown fields via `#skip` for forward compatibility with other Parquet engines.
       class Reader
+        # Maximum struct and collection nesting, so that crafted input cannot
+        # overflow the stack. Parquet metadata nests fewer than 10 levels.
+        MAX_DEPTH = 64
+        # Maximum length of a single string or binary value (64 MiB).
+        MAX_BINARY_BYTES = 64_u64 * 1024 * 1024
+
         @io : IO
         @last_field_stack = uninitialized StaticArray(Int16, 16)
         @stack_depth : Int32 = 0
@@ -153,6 +176,7 @@ module Arrow
         end
 
         def read_struct(&) : Nil
+          raise Error.new("Thrift structs are nested too deeply") if @stack_depth >= MAX_DEPTH
           if @stack_depth < 16
             @last_field_stack[@stack_depth] = @last_field_id
           else
@@ -201,9 +225,17 @@ module Arrow
           read_zigzag_i64
         end
 
+        # Reads a boolean inside a collection, which takes a byte of its own.
+        def read_bool_value : Bool
+          read_byte == BOOLEAN_TRUE
+        end
+
         def read_binary : Bytes
-          len = read_varint.to_i32
+          len = read_varint
           return Bytes.empty if len == 0
+          io = @io
+          limit = io.is_a?(IO::Memory) ? (io.bytesize - io.pos).to_u64 : MAX_BINARY_BYTES
+          raise Error.new("Thrift binary length #{len} exceeds #{limit} available bytes") if len > limit
           buf = Bytes.new(len)
           @io.read_fully(buf)
           buf
@@ -246,7 +278,8 @@ module Arrow
 
         # Skips any unknown Thrift field cleanly for forward compatibility with
         # Parquet files written by other engines (Spark, DuckDB, Arrow C++, etc.).
-        def skip(wire_type : UInt8) : Nil
+        def skip(wire_type : UInt8, depth : Int32 = 0) : Nil
+          raise Error.new("Thrift collections are nested too deeply") if depth >= MAX_DEPTH
           case wire_type
           when BOOLEAN_TRUE, BOOLEAN_FALSE
             # value encoded in wire_type
@@ -262,10 +295,10 @@ module Arrow
           when BINARY
             read_binary
           when STRUCT
-            read_struct { |_, wt| skip(wt) }
+            read_struct { |_, wt| skip(wt, depth + 1) }
           when LIST, SET
             et, sz = read_list_header
-            sz.times { skip(et) }
+            sz.times { skip_element(et, depth + 1) }
           when MAP
             sz = read_varint.to_i32
             if sz > 0
@@ -273,12 +306,21 @@ module Arrow
               kt = (kv >> 4) & 0x0F_u8
               vt = kv & 0x0F_u8
               sz.times do
-                skip(kt)
-                skip(vt)
+                skip_element(kt, depth + 1)
+                skip_element(vt, depth + 1)
               end
             end
           else
             raise Error.new("Unknown Thrift Compact wire type: #{wire_type}")
+          end
+        end
+
+        # Unlike a boolean field, a boolean inside a collection takes one byte.
+        private def skip_element(wire_type : UInt8, depth : Int32) : Nil
+          if wire_type == BOOLEAN_TRUE || wire_type == BOOLEAN_FALSE
+            read_byte
+          else
+            skip(wire_type, depth)
           end
         end
 
